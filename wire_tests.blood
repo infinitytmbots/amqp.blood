@@ -1,0 +1,201 @@
+/// AMQP frames, byte for byte.
+namespace amqp.tests
+
+priv const MOST: u64 = 131_072
+
+priv fn hexed(bytes: [u8]) -> str { std.enc.hex_str(bytes) }
+
+priv fn unhex(text: str) -> Vec<u8> { std.enc.hex_decode_vec(text.replace(" ", "")) ?? [] }
+
+priv fn method_bytes(m: amqp.internal.wire.Method) -> Vec<u8> fails { amqp.Error } {
+    let out = std.bytes.Bytes.new()
+    amqp.internal.wire.write_method(mut out, 1, m, MOST)?
+    out.into_vec()
+}
+
+/// The payload of the only frame in `bytes`.
+priv fn payload(bytes: Vec<u8>) -> Vec<u8> fails { amqp.Error } {
+    let .Some(f) = amqp.internal.wire.next_frame(bytes, 0, MOST)? else { fail .Protocol("no frame") }
+    assert f.end() == bytes.len()
+    bytes[f.from..f.to].to_vec()
+}
+
+test "a method frame has a head, two numbers, its fields and an end" {
+    // Type 1, channel 1, size 25; queue.declare; reserved; "tasks"; durable; {"x-max-length": 5}
+    let m = amqp.internal.wire.Method.QueueDeclare {
+        queue: "tasks", passive: false, durable: true, exclusive: false, auto_delete: false, arguments: amqp.Table.new().with("x-max-length", 5i32),
+    }
+    assert hexed(method_bytes(m)?) == "010001000000230032000a0000057461736b7302000000120c782d6d61782d6c656e67746849"
+        .concat("00000005ce")
+}
+
+test "publishing writes the method, the properties and the body" {
+    let out = std.bytes.Bytes.new()
+    let p = amqp.Properties { content_type: .Some("a/b"), delivery_mode: .Some(.Persistent), correlation_id: .Some("7") }
+    amqp.internal.wire.write_message(mut out, 2, .Publish { exchange: "", routing_key: "q", mandatory: true }, p, "hi", MOST)?
+    assert hexed(out) == "0100020000000a003c00280000000171"
+        .concat("01ce")
+        .concat("02000200000015003c0000000000000000000294000361")
+        .concat("2f6202")
+        .concat("0137ce")
+        .concat("030002000000026869ce")
+}
+
+test "a heartbeat has eight bytes" {
+    let out = std.bytes.Bytes.new()
+    amqp.internal.wire.write_heartbeat(mut out)
+    assert hexed(out) == "08000000000000ce"
+}
+
+test "a long body is split into frames, and an empty one has none" {
+    let body: Vec<u8> = [7u8 for _ in 0..10_000]
+    let out = std.bytes.Bytes.new()
+    let m = amqp.internal.wire.Method.Publish { exchange: "", routing_key: "q", mandatory: false }
+    amqp.internal.wire.write_message(mut out, 1, m, amqp.Properties {}, body, 4096)?
+    let at: u64 = 0
+    let sizes: Vec<u64> = []
+    while amqp.internal.wire.next_frame(out, at, 4096)? is .Some(f) {
+        if f.kind == amqp.internal.wire.FRAME_BODY { sizes.push(f.to - f.from) }
+        at = f.end()
+    }
+    assert at == out.len()
+    assert sizes == [4088, 4088, 1824]
+
+    out.clear()
+    amqp.internal.wire.write_message(mut out, 1, m, amqp.Properties {}, "", 4096)?
+    let .Some(first) = amqp.internal.wire.next_frame(out, 0, 4096)? else { fail amqp.Error.Protocol("no method") }
+    let .Some(second) = amqp.internal.wire.next_frame(out, first.end(), 4096)? else { fail amqp.Error.Protocol("no header") }
+    assert second.kind == amqp.internal.wire.FRAME_HEADER && second.end() == out.len()
+}
+
+priv fn every_value() -> amqp.Table {
+    amqp.Table.new().with("null", amqp.Value.Null).with("bool", true).with("i8", -5i8).with("u8", 200u8).with("i16", -300i16).with("u16", 60_000u16)
+        .with("i32", -70_000i32).with("u32", 4_000_000_000u32).with("i64", std.i64.MIN).with("f32", 1.5f32).with("f64", -0.25f64)
+        .with("decimal", amqp.Decimal { scale: 2, value: -1234 }).with("str", "héllo").with("bytes", amqp.Value.Bytes([0, 255]))
+        .with("time", amqp.Value.Timestamp(1_700_000_000)).with("list", amqp.Value.Array([.I32(1), .Str("two"), .Array([])]))
+        .with("table", amqp.Table.new().with("deep", amqp.Table.new()))
+}
+
+test "every method reads back as it was written" {
+    let why = amqp.CloseReason { code: 404, text: "NOT_FOUND", class_id: 50, method_id: 10 }
+    let t = every_value()
+    let all: Vec<amqp.internal.wire.Method> = [
+        .Start { version_major: 0, version_minor: 9, server_properties: t.clone(), mechanisms: "PLAIN AMQPLAIN", locales: "en_US" },
+        .StartOk { client_properties: t.clone(), mechanism: "PLAIN", response: [0, 1], locale: "en_US" }, .Secure,
+        .Tune { channel_max: 2047, frame_max: 131_072, heartbeat: 60 }, .TuneOk { channel_max: 1, frame_max: 4096, heartbeat: 0 },
+        .Open { vhost: "/" }, .OpenOk, .Close(why.clone()), .CloseOk, .Blocked { reason: "low on memory" }, .Unblocked,
+        .ChannelOpen, .ChannelOpenOk, .Flow { active: false }, .FlowOk { active: true }, .ChannelClose(why), .ChannelCloseOk,
+        .ExchangeDeclare { exchange: "e", kind: "topic", passive: true, durable: false, auto_delete: true, internal: true, arguments: t.clone() }, .ExchangeDeclareOk,
+        .ExchangeDelete { exchange: "e", if_unused: true }, .ExchangeDeleteOk,
+        .ExchangeBind { destination: "d", source: "s", routing_key: "k", arguments: t.clone() }, .ExchangeBindOk,
+        .ExchangeUnbind { destination: "d", source: "s", routing_key: "k", arguments: t.clone() }, .ExchangeUnbindOk,
+        .QueueDeclare { queue: "q", passive: true, durable: false, exclusive: true, auto_delete: true, arguments: t.clone() },
+        .QueueDeclareOk { queue: "q", message_count: 5, consumer_count: 6 },
+        .QueueBind { queue: "q", exchange: "e", routing_key: "k", arguments: t.clone() }, .QueueBindOk,
+        .QueuePurge { queue: "q" }, .QueuePurgeOk { message_count: 9 }, .QueueDelete { queue: "q", if_unused: false, if_empty: true }, .QueueDeleteOk { message_count: 1 },
+        .QueueUnbind { queue: "q", exchange: "e", routing_key: "k", arguments: t.clone() }, .QueueUnbindOk,
+        .Qos { prefetch_count: 10, global: true }, .QosOk,
+        .Consume { queue: "q", consumer_tag: "c", no_ack: true, exclusive: false, arguments: t.clone() }, .ConsumeOk { consumer_tag: "c" },
+        .Cancel { consumer_tag: "c", nowait: true }, .CancelOk { consumer_tag: "c" }, .Publish { exchange: "e", routing_key: "k", mandatory: true },
+        .Return { code: 312, text: "NO_ROUTE", exchange: "e", routing_key: "k" },
+        .Deliver { consumer_tag: "c", delivery_tag: std.u64.MAX, redelivered: true, exchange: "e", routing_key: "k" },
+        .Get { queue: "q", no_ack: true }, .GetOk { delivery_tag: 3, redelivered: false, exchange: "e", routing_key: "k", message_count: 2 }, .GetEmpty,
+        .Ack { delivery_tag: 3, multiple: true }, .Reject { delivery_tag: 4, requeue: true }, .Nack { delivery_tag: 5, multiple: false, requeue: true },
+        .ConfirmSelect, .ConfirmSelectOk, .TxSelect, .TxSelectOk, .TxCommit, .TxCommitOk, .TxRollback, .TxRollbackOk,
+    ]
+    for m in all { assert amqp.internal.wire.read_method(payload(method_bytes(m)?)?)? == m }
+}
+
+test "every property reads back as it was written" {
+    let full = amqp.Properties {
+        content_type: .Some("application/json"), content_encoding: .Some("gzip"), headers: every_value(), delivery_mode: .Some(.Transient),
+        priority: .Some(9), correlation_id: .Some("c"), reply_to: .Some("r"), expiration: .Some("60000"), message_id: .Some("m"),
+        timestamp: .Some(1_700_000_000), kind: .Some("k"), user_id: .Some("guest"), app_id: .Some("a"),
+    }
+    for p in [full, amqp.Properties {}, amqp.Properties { app_id: .Some("only") }] {
+        let out = std.bytes.Bytes.new()
+        amqp.internal.wire.write_message(mut out, 1, .GetEmpty, p, "body", MOST)?
+        let .Some(first) = amqp.internal.wire.next_frame(out, 0, MOST)? else { fail amqp.Error.Protocol("no method") }
+        let .Some(second) = amqp.internal.wire.next_frame(out, first.end(), MOST)? else { fail amqp.Error.Protocol("no header") }
+        assert amqp.internal.wire.read_header(out.view_range(second.from, second.to))? == (4, p.clone())
+    }
+}
+
+priv fn refused_frame(text: str) -> bool { (try amqp.internal.wire.next_frame(unhex(text), 0, 4096)) is .Err(.Protocol(_)) }
+
+priv fn incomplete(text: str) -> bool { (try amqp.internal.wire.next_frame(unhex(text), 0, 4096)) is .Ok(.None) }
+
+test "a frame is only read once all of it is there" {
+    assert incomplete("") && incomplete("010001000000") && incomplete("01000100000004") && incomplete("0100010000000400140029")
+    assert !incomplete("0100010000000400140029ce")
+}
+
+test "malformed frames are refused" {
+    // An unknown type, a wrong end, too large, and heartbeats with a channel or a payload.
+    assert refused_frame("09000100000000ce") && refused_frame("0100010000000400140029cf") && refused_frame("01000100001000")
+    assert refused_frame("08000100000000ce") && refused_frame("0800000000000100ce")
+    // The largest size there is must not wrap around.
+    assert refused_frame("010001ffffffff")
+    // What a server says that speaks something else.
+    assert (try amqp.internal.wire.next_frame(unhex("414d515000010000"), 0, 4096)) == .Err(.Protocol("it speaks another version of AMQP"))
+}
+
+priv fn refused_method(text: str) -> bool { (try amqp.internal.wire.read_method(unhex(text))) is .Err(.Protocol(_)) }
+
+priv fn refused_header(text: str) -> bool { (try amqp.internal.wire.read_header(unhex(text))) is .Err(.Protocol(_)) }
+
+test "malformed methods and headers are refused" {
+    assert refused_method("") && refused_method("000a") && refused_method("000affff") && refused_method("0001000a") && refused_method("003c0005")
+    // A consumer tag that is longer than the frame, and a delivery without its routing key.
+    assert refused_method("003c0015ff61") && refused_method("003c003c01610000000000000001000165")
+    // Another class, too few bytes, and a second set of flags.
+    assert refused_header("000a00000000000000000000 0000") && refused_header("003c0000000000") && refused_header("003c0000 0000000000000000 0001")
+    // Headers: longer than the frame, an unknown type, and a list longer than its table.
+    assert refused_header("003c0000 0000000000000000 2000 000000ff 0161") && refused_header("003c0000 0000000000000000 2000 00000003 01615a")
+    assert refused_header("003c0000 0000000000000000 2000 00000007 0161 41 000000ff")
+}
+
+test "tables may nest, but not without end" {
+    let t = amqp.Table.new()
+    for _ in 0..30 { t = amqp.Table.new().with("t", t) }
+    let ok = method_bytes(.QueueDeclare { queue: "", passive: false, durable: false, exclusive: false, auto_delete: false, arguments: t.clone() })?
+    assert amqp.internal.wire.read_method(payload(ok)?)? is .QueueDeclare { .. }
+    for _ in 0..100 { t = amqp.Table.new().with("t", t) }
+    let deep = method_bytes(.QueueDeclare { queue: "", passive: false, durable: false, exclusive: false, auto_delete: false, arguments: t })?
+    assert (try amqp.internal.wire.read_method(payload(deep)?)) is .Err(.Protocol(_))
+}
+
+test "bytes that aren't text never break a message" {
+    // A routing key of ff, and a header "h" whose text is ff.
+    let read = amqp.internal.wire.read_method(unhex("003c003c 0163 0000000000000001 00 00 01ff"))?
+    assert read == .Deliver { consumer_tag: "c", delivery_tag: 1, redelivered: false, exchange: "", routing_key: "\u{FFFD}" }
+    let (_, p) = amqp.internal.wire.read_header(unhex("003c0000 0000000000000000 2000 00000008 0168 53 00000001 ff"))?
+    assert p.headers == amqp.Table.new().with("h", amqp.Value.Bytes([255]))
+}
+
+test "a name the server sends twice is kept twice, and the first one counts" {
+    let (_, p) = amqp.internal.wire.read_header(unhex("003c0000 0000000000000000 2000 00000008 0161 74 01 0161 74 00"))?
+    assert p.headers.len() == 2 && p.headers.get_view("a") is .Some(.Bool(true))
+}
+
+test "what can't be written is refused, and leaves nothing behind" {
+    let long: str = "x".repeat(256)
+    let out = std.bytes.Bytes.new()
+    amqp.internal.wire.write_heartbeat(mut out)
+    assert (try amqp.internal.wire.write_method(mut out, 1, .QueuePurge { queue: long.clone() }, MOST)) is .Err(.Argument(_))
+    let publish = amqp.internal.wire.Method.Publish { exchange: "", routing_key: "q", mandatory: false }
+    assert (try amqp.internal.wire.write_message(mut out, 1, publish, amqp.Properties { reply_to: .Some(long) }, "", MOST)) is .Err(.Argument(_))
+    // Headers can't be split over frames.
+    let big = amqp.Properties { headers: amqp.Table.new().with("a", "x".repeat(5000)) }
+    assert (try amqp.internal.wire.write_message(mut out, 1, publish, big, "", 4096)) is .Err(.Argument(_))
+    assert out.len() == 8
+}
+
+test "tables replace, remove and convert" {
+    let t = amqp.Table.new().with("a", 1i32).with("b", "x").with("a", 2i64)
+    assert t.len() == 2 && t.fields()[0].value == .I64(2) && t.contains("b") && !t.contains("c")
+    assert t.remove("a") == .Some(.I64(2)) && t.remove("a") == .None && t.len() == 1
+    let list: Vec<str> = ["a", "b"]
+    assert amqp.ToValue.to_value(list) == .Array([.Str("a"), .Str("b")])
+    assert amqp.Value.U8(7).as_i64() == .Some(7) && amqp.Value.Str("7").as_i64() == .None
+}

@@ -1,0 +1,32 @@
+/// Waiting between attempts. `fault_tests.blood` breaks real connections.
+namespace amqp.tests
+
+test "waits double up to a limit, and vary" {
+    provide { std.sys.Host } {
+        let lost = amqp.Error.Network { address: "h:1", reason: "gone" }
+        let r = amqp.Recovery { initial_delay_ms: 100, max_delay_ms: 1000 }
+        for (tries, middle) in [(0u64, 100u64), (1, 200), (3, 800), (4, 1000), (63, 1000), (std.u64.MAX, 1000)] {
+            for _ in 0..50 {
+                let ms = amqp.internal.backoff.next_delay(r, tries, lost)?
+                assert ms >= middle - middle / 5 && ms <= std.num.min(middle + middle / 5, 1000)
+            }
+        }
+        assert amqp.internal.backoff.next_delay(amqp.Recovery { initial_delay_ms: 0 }, 3, lost)? == 0
+    }
+}
+
+priv fn closed(code: u16) -> amqp.Error { .ConnectionClosed(amqp.CloseReason { code, text: "" }) }
+
+test "only what a new connection can repair is tried again" {
+    provide { std.sys.Host } {
+        for code in [320u16, 506, 541] { assert closed(code).is_recoverable() }
+        for code in [402u16, 403, 501, 503, 530, 540] { assert !closed(code).is_recoverable() }
+        assert amqp.Error.ConsumerCancelled("c").is_recoverable()
+        for e in [amqp.Error.Auth("no"), .Tls { address: "", reason: "" }, .Closed("done"), .ChannelClosed(amqp.CloseReason { code: 404, text: "" }), .Cancelled] {
+            assert !e.is_recoverable() && (try amqp.internal.backoff.next_delay(amqp.Recovery {}, 0, e)) == .Err(e.clone())
+        }
+        let limited = amqp.Recovery { max_retries: .Some(2) }
+        let lost = amqp.Error.Timeout { doing: "connecting" }
+        assert (try amqp.internal.backoff.next_delay(limited, 1, lost)) is .Ok(_) && (try amqp.internal.backoff.next_delay(limited, 2, lost)) == .Err(lost.clone())
+    }
+}

@@ -1,0 +1,170 @@
+/// Settings, and the addresses they are read from.
+///
+/// Addresses hold passwords, and a typo can put one anywhere. So no error here ever contains text
+/// from the address, only which part is wrong.
+namespace amqp
+
+/// Everything a [[Connection]] can be told. Every field has a default.
+@derive(Eq)
+pub struct Config {
+    /// A host name, or an IPv4 or IPv6 address without brackets.
+    pub host: str = "localhost",
+    pub port: u16 = 5672,
+    pub username: str = "guest",
+    pub password: str = "guest",
+    /// The virtual host.
+    pub vhost: str = "/",
+    /// Encrypt the connection. Without it, the password and all messages travel as plain text.
+    pub tls: bool = false,
+    /// PEM file with the certificate authorities to trust instead of the system's.
+    pub tls_ca_file: str = "",
+    /// Seconds between signs of life. A server that is silent for twice as long counts as gone. The
+    /// server may ask for less. 0 turns this off.
+    pub heartbeat: u16 = 60,
+    /// The largest frame to send and accept, in bytes, from 8192. The server may ask for less. Longer
+    /// messages take several frames.
+    pub frame_max: u32 = 131_072,
+    /// How many channels may be open at once. The server may ask for less.
+    pub channel_max: u16 = 2047,
+    /// Limit for connecting, with TLS and login.
+    pub connection_timeout_ms: u64 = 30_000,
+    /// Limit for each call that waits for the server. 0 means none.
+    pub timeout_ms: u64 = 30_000,
+    /// The largest message to accept, in bytes. A larger one ends the connection.
+    pub max_message_size: u64 = 134_217_728,
+    /// Shown in RabbitMQ's list of connections and in its logs.
+    pub connection_name: str = "",
+}
+
+/// The settings, with the password hidden.
+impl std.Show for Config {
+    fn show(c: Self, mut out: str) {
+        out.push("Config { host: \"${c.host}\", port: ${c.port}, username: \"${c.username}\", password: <redacted>, vhost: \"${c.vhost}\", tls: ${c.tls} }")
+    }
+}
+
+/// Reads `amqp://user:password@host:port/vhost?option=value`, or `amqps://` for TLS.
+///
+/// Every part after `//` is optional. Reserved characters must be percent-encoded, so the virtual
+/// host `/` is `%2F`. The options are RabbitMQ's: `heartbeat`, `connection_timeout`, `channel_max` and
+/// `cacertfile`, and also `frame_max`. Unknown ones are refused.
+pub fn Config.from_url(url: str) -> Config from {} fails { Error } {
+    let tls = url.starts_with("amqps://")
+    if !tls && !url.starts_with("amqp://") { fail .Config("the address must start with amqp:// or amqps://") }
+    let c = Config { tls, port: if tls { 5671 } else { 5672 } }
+    let rest: str = url[(if tls { 8u64 } else { 7u64 })..]
+    let slash = std.bytes.find_byte2(rest, 0, rest.len(), '/', '?')
+    let authority: str = rest[0..slash]
+    let tail: str = rest[(if slash < rest.len() && rest.byte(slash) == '/' { slash + 1 } else { slash })..]
+    let question = std.text.find_byte_in(tail, 0, tail.len(), '?')
+    // An unescaped `/` or `?` in the password would end the host early and leave the `@` behind.
+    if tail.contains("@") { fail .Config("reserved characters in the address must be percent-encoded") }
+    let at = std.bytes.rfind_byte(authority, '@')
+    if at is .Some(i) { read_login(mut c, authority[0..i])? }
+    read_host(mut c, authority[(if at is .Some(i) { i + 1 } else { 0 })..])?
+    if question > 0 { c.vhost = decoded(tail[0..question], "the virtual host")? }
+    if question < tail.len() { read_options(mut c, tail[question + 1..])? }
+    c.validate()?
+    c
+}
+
+priv fn read_login(mut c: Config, text: str) fails { Error } {
+    let colon = std.text.find_byte_in(text, 0, text.len(), ':')
+    let password: str = text[std.num.min(colon + 1, text.len())..]
+    if text.contains("@") || password.contains(":") { fail .Config("the username and password must be percent-encoded") }
+    c.username = decoded(text[0..colon], "the username")?
+    c.password = decoded(password, "the password")?
+}
+
+priv fn read_host(mut c: Config, text: str) fails { Error } {
+    if text.is_empty() { return }
+    let bracketed = text.starts_with("[")
+    let from: u64 = if bracketed { 1 } else { 0 }
+    let to = std.text.find_byte_in(text, 0, text.len(), if bracketed { ']' } else { ':' })
+    if bracketed && (to == text.len() || (try std.sys.Ipv6Addr.parse(text[1..to])) is .Err(_)) { fail .Config("the host isn't a valid IPv6 address") }
+    let host = decoded(text[from..to], "the host")?
+    if !host.is_empty() { c.host = std.text.lower(host) }
+    let rest: str = text[(if bracketed { to + 1 } else { to })..]
+    if rest.is_empty() || rest == ":" { return }
+    let port: Option<u64> = if rest.starts_with(":") { parse_count(rest[1..]) } else { .None }
+    let .Some(n) = port else { fail .Config("the port must be a number") }
+    if n == 0 || n > 65_535 { fail .Config("the port must be between 1 and 65535") }
+    c.port = n.to_u16()
+}
+
+/// Undoes percent-encoding. `part` names what is being read, for the error.
+priv fn decoded(text: str, part: str) -> str from {} fails { Error } {
+    let src: [u8] = text
+    let out: Vec<u8> = Vec.with_capacity(src.len())
+    let at: u64 = 0
+    while at < src.len() {
+        if src[at] != '%' {
+            out.push(src[at])
+            at += 1
+            continue
+        }
+        let digits: Option<(u8, u8)> = if src.len() - at < 3 { .None } else {
+            match (std.enc.hex_nibble(src[at + 1]), std.enc.hex_nibble(src[at + 2])) {
+                (.Some(high), .Some(low)) => .Some((high, low)),
+                _ => .None,
+            }
+        }
+        let .Some((high, low)) = digits else { fail .Config("${part} has a % that isn't followed by two hex digits") }
+        out.push(high * 16 + low)
+        at += 3
+    }
+    try { std.text.from_utf8(out)? } catch { std.Malformed { .. } => fail .Config("${part} isn't valid UTF-8") }
+}
+
+/// Digits only, or `.None`.
+priv fn parse_count(text: str) -> Option<u64> {
+    for b in std.bytes.of_str(text) { if !std.text.is_ascii_digit(b) { return .None } }
+    try { .Some(std.num.parse_u64(text)?) } catch { std.Malformed { .. } | std.Overflow { .. } => .None }
+}
+
+priv fn read_options(mut c: Config, query: str) fails { Error } {
+    let seen: Vec<str> = []
+    for pair in query.split("&") {
+        if pair.is_empty() { continue }
+        let eq = std.text.find_byte_in(pair, 0, pair.len(), '=')
+        if eq == 0 || eq == pair.len() { fail .Config("an option in the address must look like name=value") }
+        let name = decoded(pair[0..eq], "an option's name")?
+        let value = decoded(pair[eq + 1..], "an option's value")?
+        if seen.contains(name) { fail .Config("an option in the address is set twice") }
+        seen.push(name.clone())
+        match name {
+            "heartbeat" => c.heartbeat = number(value, "heartbeat", 65_535)?.to_u16(),
+            "channel_max" | "channelMax" => c.channel_max = number(value, "channel_max", 65_535)?.to_u16(),
+            "frame_max" | "frameMax" => c.frame_max = number(value, "frame_max", std.u32.MAX.to_u64())?.to_u32(),
+            "connection_timeout" => c.connection_timeout_ms = number(value, "connection_timeout", MAX_INTERVAL_MS)?,
+            "cacertfile" => c.tls_ca_file = value,
+            "auth_mechanism" => { if std.text.lower(value) != "plain" { fail .Config("only the login mechanism `plain` is supported") } },
+            "verify" => { if value != "verify_peer" { fail .Config("the server's certificate is always checked: `verify` can only be `verify_peer`") } },
+            "certfile" | "keyfile" | "password" => fail .Config("client certificates aren't supported"),
+            "server_name_indication" => fail .Config("the option `server_name_indication` isn't supported"),
+            _ => fail .Config("the address has an option that isn't known"),
+        }
+    }
+}
+
+priv fn number(value: str, name: str, most: u64) -> u64 fails { Error } {
+    let .Some(n) = parse_count(value) else { fail .Config("the option `${name}` must be a number") }
+    if n > most { fail .Config("the option `${name}` can be at most $most") }
+    n
+}
+
+/// A century, which keeps every deadline within the clock's range.
+priv const MAX_INTERVAL_MS: u64 = 3_153_600_000_000
+
+/// Checks the settings. [[Connection.connect_with]] does this for you.
+pub fn Config.validate(c: Config) fails { Error } {
+    if c.host.is_empty() || c.host.contains("\0") || c.port == 0 { fail .Config("the host or port is missing") }
+    if c.username.contains("\0") || c.password.contains("\0") { fail .Config("the username and password can't contain a zero byte") }
+    if c.vhost.len() > 255 { fail .Config("the virtual host has at most 255 bytes") }
+    // RabbitMQ 4.1 and later refuse less.
+    if c.frame_max < 8192 { fail .Config("frame_max must be at least 8192") }
+    if c.channel_max == 0 { fail .Config("channel_max must be at least 1") }
+    if c.connection_timeout_ms == 0 { fail .Config("connection_timeout_ms must be positive") }
+    if c.connection_timeout_ms > MAX_INTERVAL_MS || c.timeout_ms > MAX_INTERVAL_MS { fail .Config("a time limit is out of range") }
+    if !c.tls && !c.tls_ca_file.is_empty() { fail .Config("a file with trusted certificates is set, but TLS is off: use amqps://") }
+}

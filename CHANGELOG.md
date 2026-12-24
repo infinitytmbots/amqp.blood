@@ -1,0 +1,12 @@
+# Changelog
+
+Versions follow [Semantic Versioning](https://semver.org). Before 1.0, a minor version may contain breaking changes.
+
+## 0.1.0
+
+First release, for Blood 0.0.21.
+
+- Added `Connection.create_confirm_channel()` and synchronized confirm numbering with the order of frames on the channel.
+- Confirm waits reject invalid numbers and disabled confirms. Individual lookups preserve previously reported refusals within a bounded history.
+- Consumer handles stay attached to their own deliveries when tags are reused.
+- Delivery and return logs omit bodies and headers. The retry guide covers partial routing and deduplication.

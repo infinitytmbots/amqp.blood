@@ -1,0 +1,270 @@
+/// Connecting, logging in, and what concerns a whole connection.
+namespace amqp
+
+/// A connection to a RabbitMQ server.
+///
+/// One connection serves many [[Channel]]s, and many tasks. It works without a task of its own: the
+/// calls that wait for the server also keep the connection going. If your code can be busy for longer
+/// than the heartbeat without making any call, let another task [[Connection.run]] it.
+///
+/// ```blood
+/// let connection = amqp.Connection.connect("amqp://localhost")?
+/// defer connection.close()
+/// ```
+pub struct Connection { priv core: std.sync.Shared<Core> }
+
+/// News about a whole [[Connection]].
+@derive(Eq, Show)
+pub enum ConnectionEvent {
+    /// The server is short of memory or disk space, and takes no messages until `Unblocked`.
+    Blocked { reason: str },
+    Unblocked,
+}
+
+/// Connects to an address such as `amqp://user:password@host/vhost`. See [[Config.from_url]].
+pub fn Connection.connect(url: str) -> Connection needs { Io } fails { Error } { Connection.connect_with(Config.from_url(url)?)? }
+
+/// Connects and logs in.
+pub fn Connection.connect_with(config: Config) -> Connection needs { Io } fails { Error } {
+    config.validate()?
+    let deadline = deadline_after(config.connection_timeout_ms)
+    let roots: Option<tls.TrustStore> = if config.tls { .Some(load_roots(config.tls_ca_file)?) } else { .None }
+    start(move open_link(Address { host: config.host.clone(), port: config.port }, roots, deadline)?, config, deadline)?
+}
+
+priv fn load_roots(path: str) -> tls.TrustStore needs { std.sys.Fs, std.sys.TlsRoots } fails { Error } {
+    if path.is_empty() {
+        return try { tls.TrustStore.system()? } catch { e => fail .Config("can't load the system's trusted certificates: ${std.text.show(e)}") }
+    }
+    let pem = try { std.sys.Fs.read(path)? } catch { e => fail .Config("can't read the file with trusted certificates: ${std.text.show(e)}") }
+    let roots = try { tls.TrustStore.from_pem(pem)? } catch { e => fail .Config("the file with trusted certificates has no usable ones: ${std.text.show(e)}") }
+    if roots.len() == 0 { fail .Config("the file with trusted certificates has no usable ones") }
+    roots
+}
+
+/// What was agreed on at login.
+@derive(Copy)
+priv struct Tuned { priv limits: internal.session.Limits, priv heartbeat: u16 }
+
+/// Logs in on an open link, and closes the link on failure.
+priv fn start(move link: Link, config: Config, deadline: u64) -> Connection needs { Io } fails { Error } {
+    let rx = std.bytes.Bytes.new()
+    let ready: Result<(Tuned, std.sys.Waker), Error> = try {
+        let tuned = log_in(mut link, mut rx, config, deadline)?
+        let waker = try { link.pump.poll.waker(std.sys.WAKE_TOKEN)? } catch { e => fail io_error(link.address, e) }
+        .Ok((tuned, waker))
+    } catch { e => .Err(e) }
+    match move ready {
+        .Err(e) => {
+            close_link(move link)
+            fail e
+        },
+        .Ok((tuned, waker)) => {
+            let Link { wire, pump, address } = move link
+            let now = std.sys.Clock.now()
+            let state = State {
+                session: internal.session.Session.new(tuned.limits), wire, pump: .Some(pump), address, rx, out_at: 0, sent: 0, waiting: Vec.new_linear(), last_waiter: 0,
+                heartbeat_ns: tuned.heartbeat.to_u64() * SECOND, sent_at: now, heard_at: now, lapse: 0, full: false,
+            }
+            Connection { core: std.sync.Shared.new(Core { state: std.sync.Mutex.new(state), waker, timeout_ms: config.timeout_ms }) }
+        },
+    }
+}
+
+priv fn os_name() -> str {
+    match std.os.target() {
+        .Linux => "Linux",
+        .MacOs => "macOS",
+        .Windows => "Windows",
+        .Wasm => "WebAssembly",
+    }
+}
+
+/// Tells the server which extensions this package understands.
+priv fn client_properties(name: str) -> Table {
+    let can = Table.new().with("publisher_confirms", true).with("exchange_exchange_bindings", true).with("basic.nack", true)
+        .with("consumer_cancel_notify", true).with("connection.blocked", true).with("authentication_failure_close", true)
+    let about = Table.new().with("product", "amqp.blood").with("version", VERSION).with("platform", "Blood on ${os_name()}").with("capabilities", can)
+    if name.is_empty() { about } else { about.with("connection_name", name) }
+}
+
+/// The smaller of two limits, where 0 stands for none.
+priv fn lower(server: u64, client: u64) -> u64 { if server == 0 { client } else if client == 0 { server } else { std.num.min(server, client) } }
+
+/// Goes through AMQP's opening steps.
+priv fn log_in(mut link: Link, mut rx: std.bytes.Bytes, config: Config, deadline: u64) -> Tuned
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    let doing = "logging in to ${link.address}"
+    link_write(mut link, internal.wire.PROTOCOL_HEADER, deadline, doing)?
+    let .Some(first) = next_method(mut link, mut rx, config, deadline, doing)? else { fail network(link.address, "the server closed the connection") }
+    match first {
+        .Start { mechanisms, .. } => { if !mechanisms.split(" ").contains("PLAIN") { fail .Auth("the server doesn't offer the login mechanism PLAIN") } },
+        .Close(why) => fail .ConnectionClosed(why.clone()),
+        _ => fail .Protocol("it doesn't start the login"),
+    }
+    let response: Vec<u8> = [0]
+    response.append_move(std.bytes.of_str(config.username))
+    response.push(0)
+    response.append_move(std.bytes.of_str(config.password))
+    say(mut link, .StartOk { client_properties: client_properties(config.connection_name), mechanism: "PLAIN", response, locale: "en_US" }, config, deadline, doing)?
+
+    let .Some(second) = next_method(mut link, mut rx, config, deadline, doing)? else {
+        // Servers without `authentication_failure_close` only hang up.
+        fail .Auth("the server closed the connection, which usually means that the username or password is wrong")
+    }
+    let (channel_max, frame_max, heartbeat) = match second {
+        .Tune { channel_max, frame_max, heartbeat } => (channel_max, frame_max, heartbeat),
+        // Its text isn't repeated: a hostile server could put the password in there.
+        .Close(why) if why.code == 403 => fail .Auth("the server refused the username or password"),
+        .Close(why) => fail .ConnectionClosed(why.clone()),
+        .Secure => fail .Auth("the server asks for more than a username and password"),
+        _ => fail .Protocol("it doesn't finish the login"),
+    }
+    if frame_max != 0 && frame_max.to_u64() < internal.wire.MIN_FRAME_MAX { fail .Protocol("it wants smaller frames than AMQP allows") }
+    let tuned = Tuned {
+        limits: internal.session.Limits {
+            frame_max: lower(frame_max.to_u64(), config.frame_max.to_u64()), channel_max: lower(channel_max.to_u64(), config.channel_max.to_u64()),
+            max_message_size: config.max_message_size,
+        },
+        // Only this side can turn heartbeats off.
+        heartbeat: if config.heartbeat == 0 { 0 } else { lower(heartbeat.to_u64(), config.heartbeat.to_u64()).to_u16() },
+    }
+    say(mut link, .TuneOk { channel_max: tuned.limits.channel_max.to_u16(), frame_max: tuned.limits.frame_max.to_u32(), heartbeat: tuned.heartbeat }, config, deadline, doing)?
+    say(mut link, .Open { vhost: config.vhost.clone() }, config, deadline, doing)?
+
+    let .Some(third) = next_method(mut link, mut rx, config, deadline, doing)? else {
+        fail network(link.address, "the server closed the connection when asked for the virtual host")
+    }
+    match third {
+        .OpenOk => tuned,
+        .Close(why) => fail .ConnectionClosed(why.clone()),
+        _ => fail .Protocol("it doesn't open the virtual host"),
+    }
+}
+
+priv fn say(mut link: Link, m: internal.wire.Method, config: Config, deadline: u64, doing: str) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    let out = std.bytes.Bytes.new()
+    internal.wire.write_method(mut out, 0, m, config.frame_max.to_u64())?
+    link_write(mut link, out, deadline, doing)?
+}
+
+/// The next method during login. `.None` if the server has hung up.
+priv fn next_method(mut link: Link, mut rx: std.bytes.Bytes, config: Config, deadline: u64, doing: str) -> Option<internal.wire.Method>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    loop {
+        if internal.wire.next_frame(rx, 0, config.frame_max.to_u64())? is .Some(f) {
+            if f.kind == internal.wire.FRAME_HEARTBEAT {
+                rx.consume(f.end())
+                continue
+            }
+            if f.channel != 0 || f.kind != internal.wire.FRAME_METHOD { fail .Protocol("a message during the login") }
+            let m = internal.wire.read_method(rx.view_range(f.from, f.to))?
+            rx.consume(f.end())
+            return .Some(m)
+        }
+        if !link_read(mut link, mut rx, READ_SIZE, deadline, doing)? { return .None }
+    }
+}
+
+/// Opens a channel. Most of AMQP happens on channels. They are cheap, so use one for each task.
+pub fn Connection.create_channel(c: Connection) -> Channel needs { Io } fails { Error } {
+    let serial = std.sync.next_unique_id()
+    let made: Result<u64, Error> = c.core.with { core => reserve(core, serial) }
+    match move made {
+        .Err(e) => fail e,
+        .Ok(id) => {
+            let channel = Channel { core: c.core.share(), id, serial }
+            errdefer channel.close()
+            let _ = channel_call(channel, .ChannelOpen, "opening a channel")?
+            channel
+        },
+    }
+}
+
+/// Opens a channel with publisher confirms already enabled. Each [[Channel.publish]] on
+/// it returns a number that can be passed to [[Channel.wait_for_confirm]].
+pub fn Connection.create_confirm_channel(c: Connection) -> Channel needs { Io } fails { Error } {
+    let channel = c.create_channel()?
+    errdefer channel.close()
+    channel.confirm_select()?
+    channel
+}
+
+priv fn reserve(core: Core, serial: u64) -> Result<u64, Error> { core.state.with { mut s => try s.session.new_channel(serial) } }
+
+/// True until the connection is closed or lost.
+pub fn Connection.is_open(c: Connection) -> bool { c.core.with { core => core.state.with { mut s => s.session.ended is .None } } }
+
+/// Why the server takes no messages for now, or `.None` if it does. Consuming goes on meanwhile.
+pub fn Connection.blocked(c: Connection) -> Option<str> { c.core.with { core => core.state.with { mut s => s.session.blocked.clone() } } }
+
+/// Waits for news about the connection, up to `wait_ms`. `.None` means there was none.
+///
+/// It keeps the latest 16. Fails when the connection has ended.
+pub fn Connection.next_event(c: Connection, wait_ms: u64) -> Option<ConnectionEvent> needs { Io } fails { Error } {
+    let deadline = deadline_after(wait_ms)
+    let got: Result<Option<ConnectionEvent>, Error> = c.core.with { core => try await_event(core, deadline) }
+    match move got {
+        .Ok(event) => event,
+        .Err(e) => fail e,
+    }
+}
+
+priv fn await_event(core: Core, deadline: u64) -> Option<ConnectionEvent> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    loop {
+        let found: Result<Option<ConnectionEvent>, Error> = core.state.with { mut s =>
+            if s.session.events.pop_front() is .Some(event) { .Ok(.Some(event)) } else if s.session.ended is .Some(e) { .Err(e.clone()) } else { .Ok(.None) }
+        }
+        match move found {
+            .Ok(.Some(event)) => return .Some(event),
+            .Err(e) => fail e,
+            .Ok(.None) => { if !core_wait(core, .Event, deadline)? { return .None } },
+        }
+    }
+}
+
+/// Keeps the connection going until it ends, so that other tasks can take their time between calls.
+///
+/// ```blood
+/// race {
+///     connection.run()?,
+///     handle_messages(channel)?,
+/// }
+/// ```
+///
+/// Returns when the connection is closed from this side or the task is cancelled, and fails when the
+/// connection is lost.
+pub fn Connection.run(c: Connection) needs { Io } fails { Error } {
+    let ended: Result<bool, Error> = c.core.with { core => try core_wait(core, .End, NO_DEADLINE) }
+    if ended is .Err(.Cancelled) { return }
+    let why = c.core.with { core => core.state.with { mut s => s.session.ended.clone() } }
+    match move why {
+        .Some(e) if e.is_connection_lost() => fail e.clone(),
+        _ => (),
+    }
+}
+
+/// How long closing may take, besides `timeout_ms`.
+priv const CLOSE_NS: u64 = 10 * SECOND
+
+/// Closes the connection and all its channels. The server puts messages that weren't acknowledged
+/// back into their queues.
+pub fn Connection.close(move c: Connection) needs { Io } {
+    let Connection { core } = move c
+    core.with { shared => say_goodbye(shared) }
+    release_core(move core)
+}
+
+priv fn say_goodbye(core: Core) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let deadline = std.num.min(core_deadline(core), std.sys.Clock.now() + CLOSE_NS)
+    core_tell(core, move core.state.with({ mut s => ask_to_close(mut s); news(mut s) }))
+    let _ = core_wait(core, .End, deadline) ?? false
+    core_tell(core, move core.state.with({ mut s => hang_up(mut s); news(mut s) }))
+}
+
+priv fn ask_to_close(mut s: State) needs { std.sys.Net, std.sys.Clock } {
+    // A server that takes no messages doesn't read this either.
+    if s.session.ended is .Some(_) || s.session.blocked is .Some(_) { return }
+    internal.wire.write_method(mut s.session.out, 0, .Close(CloseReason { code: 200, text: "Goodbye" }), s.session.limits.frame_max) ?? ()
+    flush_or_give_up(mut s)
+}

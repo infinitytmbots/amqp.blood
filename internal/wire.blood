@@ -1,0 +1,812 @@
+/// AMQP 0-9-1 frames, byte for byte, with RabbitMQ's extensions. No I/O happens here.
+///
+/// Where the specification and RabbitMQ disagree, this follows RabbitMQ's published errata.
+namespace amqp.internal.wire
+
+/// What a client says first.
+pub const PROTOCOL_HEADER: [u8; 8] = [0x41, 0x4d, 0x51, 0x50, 0, 0, 9, 1]
+
+pub const FRAME_METHOD: u8 = 1
+pub const FRAME_HEADER: u8 = 2
+pub const FRAME_BODY: u8 = 3
+pub const FRAME_HEARTBEAT: u8 = 8
+priv const FRAME_END: u8 = 0xCE
+
+/// The bytes of a frame besides its payload.
+pub const OVERHEAD: u64 = 8
+priv const HEAD_LEN: u64 = 7
+
+/// Every peer must accept frames of this size.
+pub const MIN_FRAME_MAX: u64 = 4096
+
+/// How deep tables and arrays from the server may nest. Real ones go two or three deep.
+pub const MAX_DEPTH: u64 = 32
+
+pub const CLASS_BASIC: u16 = 60
+
+/// The start of a frame that has arrived in full.
+@derive(Copy, Eq, Show)
+pub struct Frame {
+    pub kind: u8,
+    pub channel: u16,
+    /// Where the payload starts and ends in the bytes given to [[next_frame]].
+    pub from: u64,
+    pub to: u64,
+}
+
+/// How many bytes [[next_frame]] has to skip to get behind `f`.
+pub fn Frame.end(f: Frame) -> u64 { f.to + 1 }
+
+priv fn bad(why: str) -> amqp.Error { .Protocol(why.clone()) }
+
+/// Looks for a whole frame at `at`. `.None` means more bytes are needed. `most` is the largest whole
+/// frame to accept, and is checked before the frame has arrived.
+pub fn next_frame(bytes: [u8], at: u64, most: u64) -> Option<Frame> fails { amqp.Error } {
+    if at + HEAD_LEN > bytes.len() { return .None }
+    let kind = bytes[at]
+    if kind != FRAME_METHOD && kind != FRAME_HEADER && kind != FRAME_BODY && kind != FRAME_HEARTBEAT {
+        // A server that wants another version of AMQP answers with its own protocol header.
+        if kind == 0x41 && bytes[at + 1] == 0x4d && bytes[at + 2] == 0x51 && bytes[at + 3] == 0x50 { fail bad("it speaks another version of AMQP") }
+        fail bad("a frame has the unknown type $kind")
+    }
+    let channel = std.bytes.load_u16_be(bytes, at + 1)
+    let size = std.bytes.load_u32_be(bytes, at + 3).to_u64()
+    if size + OVERHEAD > most { fail bad("a frame of ${size + OVERHEAD} bytes, but $most is the limit") }
+    if kind == FRAME_HEARTBEAT && (channel != 0 || size != 0) { fail bad("a malformed heartbeat") }
+    let from = at + HEAD_LEN
+    if from + size >= bytes.len() { return .None }
+    if bytes[from + size] != FRAME_END { fail bad("a frame doesn't end where it should") }
+    .Some(Frame { kind, channel, from, to: from + size })
+}
+
+/// The methods of the protocol that this package sends or understands.
+@derive(Eq, Show)
+pub enum Method {
+    Start { version_major: u8, version_minor: u8, server_properties: amqp.Table, mechanisms: str, locales: str },
+    StartOk { client_properties: amqp.Table, mechanism: str, response: Vec<u8>, locale: str },
+    Secure,
+    Tune { channel_max: u16, frame_max: u32, heartbeat: u16 },
+    TuneOk { channel_max: u16, frame_max: u32, heartbeat: u16 },
+    Open { vhost: str },
+    OpenOk,
+    Close(amqp.CloseReason),
+    CloseOk,
+    Blocked { reason: str },
+    Unblocked,
+    ChannelOpen,
+    ChannelOpenOk,
+    Flow { active: bool },
+    FlowOk { active: bool },
+    ChannelClose(amqp.CloseReason),
+    ChannelCloseOk,
+    ExchangeDeclare { exchange: str, kind: str, passive: bool, durable: bool, auto_delete: bool, internal: bool, arguments: amqp.Table },
+    ExchangeDeclareOk,
+    ExchangeDelete { exchange: str, if_unused: bool },
+    ExchangeDeleteOk,
+    ExchangeBind { destination: str, source: str, routing_key: str, arguments: amqp.Table },
+    ExchangeBindOk,
+    ExchangeUnbind { destination: str, source: str, routing_key: str, arguments: amqp.Table },
+    ExchangeUnbindOk,
+    QueueDeclare { queue: str, passive: bool, durable: bool, exclusive: bool, auto_delete: bool, arguments: amqp.Table },
+    QueueDeclareOk { queue: str, message_count: u32, consumer_count: u32 },
+    QueueBind { queue: str, exchange: str, routing_key: str, arguments: amqp.Table },
+    QueueBindOk,
+    QueuePurge { queue: str },
+    QueuePurgeOk { message_count: u32 },
+    QueueDelete { queue: str, if_unused: bool, if_empty: bool },
+    QueueDeleteOk { message_count: u32 },
+    QueueUnbind { queue: str, exchange: str, routing_key: str, arguments: amqp.Table },
+    QueueUnbindOk,
+    Qos { prefetch_count: u16, global: bool },
+    QosOk,
+    Consume { queue: str, consumer_tag: str, no_ack: bool, exclusive: bool, arguments: amqp.Table },
+    ConsumeOk { consumer_tag: str },
+    /// `nowait` is set when the server cancels, because it wants no answer.
+    Cancel { consumer_tag: str, nowait: bool },
+    CancelOk { consumer_tag: str },
+    Publish { exchange: str, routing_key: str, mandatory: bool },
+    Return { code: u16, text: str, exchange: str, routing_key: str },
+    Deliver { consumer_tag: str, delivery_tag: u64, redelivered: bool, exchange: str, routing_key: str },
+    Get { queue: str, no_ack: bool },
+    GetOk { delivery_tag: u64, redelivered: bool, exchange: str, routing_key: str, message_count: u32 },
+    GetEmpty,
+    Ack { delivery_tag: u64, multiple: bool },
+    Reject { delivery_tag: u64, requeue: bool },
+    Nack { delivery_tag: u64, multiple: bool, requeue: bool },
+    ConfirmSelect,
+    ConfirmSelectOk,
+    TxSelect,
+    TxSelectOk,
+    TxCommit,
+    TxCommitOk,
+    TxRollback,
+    TxRollbackOk,
+}
+
+// ---- Reading ----
+
+priv fn cut_short() -> amqp.Error { bad("a frame is cut short") }
+
+priv fn read_u8(mut r: std.bytes.Reader) -> u8 fails { amqp.Error } {
+    let .Some(x) = r.u8() else { fail cut_short() }
+    x
+}
+
+priv fn read_u16(mut r: std.bytes.Reader) -> u16 fails { amqp.Error } {
+    let .Some(x) = r.u16_be() else { fail cut_short() }
+    x
+}
+
+priv fn read_u32(mut r: std.bytes.Reader) -> u32 fails { amqp.Error } {
+    let .Some(x) = r.u32_be() else { fail cut_short() }
+    x
+}
+
+priv fn read_u64(mut r: std.bytes.Reader) -> u64 fails { amqp.Error } {
+    let .Some(x) = r.u64_be() else { fail cut_short() }
+    x
+}
+
+/// Names and short text. Routing keys may hold any bytes, so bad UTF-8 is replaced, not refused:
+/// refusing would leave the message in its queue to break the next connection too.
+priv fn read_short(mut r: std.bytes.Reader) -> str fails { amqp.Error } {
+    let n = read_u8(mut r)?
+    let .Some(raw) = r.take(n.to_u64()) else { fail cut_short() }
+    std.text.from_utf8_lossy(raw)
+}
+
+priv fn read_long(mut r: std.bytes.Reader) -> Vec<u8> fails { amqp.Error } {
+    let n = read_u32(mut r)?
+    let .Some(raw) = r.take(n.to_u64()) else { fail cut_short() }
+    raw.to_vec()
+}
+
+/// Reads a table. Its length was checked against the frame, so it can't ask for more memory than a
+/// few times the frame's size.
+pub fn read_table(mut r: std.bytes.Reader, depth: u64 = 0) -> amqp.Table fails { amqp.Error } {
+    let n = read_u32(mut r)?.to_u64()
+    let .Some(raw) = r.take(n) else { fail cut_short() }
+    if n == 0 { return amqp.Table.new() }
+    if depth >= MAX_DEPTH { fail bad("a table is nested more than $MAX_DEPTH levels deep") }
+    let inner = std.bytes.Reader.new(raw)
+    let fields: Vec<amqp.Field> = []
+    while !inner.is_empty() {
+        let name = read_short(mut inner)?
+        fields.push(amqp.Field { name, value: read_value(mut inner, depth + 1)? })
+    }
+    amqp.Table.from_fields(move fields)
+}
+
+priv fn read_value(mut r: std.bytes.Reader, depth: u64) -> amqp.Value fails { amqp.Error } {
+    let tag = read_u8(mut r)?
+    match tag {
+        'V' => .Null,
+        't' => .Bool(read_u8(mut r)? != 0),
+        'b' => {
+            let .Some(x) = r.i8() else { fail cut_short() }
+            .I8(x)
+        },
+        'B' => .U8(read_u8(mut r)?),
+        's' => {
+            let .Some(x) = r.i16_be() else { fail cut_short() }
+            .I16(x)
+        },
+        'u' => .U16(read_u16(mut r)?),
+        'I' => .I32(read_u32(mut r)?.cast_signed()),
+        'i' => .U32(read_u32(mut r)?),
+        // Some clients write `L`, and RabbitMQ reads both the same way.
+        'l' | 'L' => .I64(read_u64(mut r)?.cast_signed()),
+        'f' => .F32(std.f32.from_bits(read_u32(mut r)?)),
+        'd' => .F64(std.f64.from_bits(read_u64(mut r)?)),
+        'D' => {
+            let scale = read_u8(mut r)?
+            .Decimal(amqp.Decimal { scale, value: read_u32(mut r)?.cast_signed() })
+        },
+        'S' => {
+            let raw = read_long(mut r)?
+            match (try std.text.from_utf8_slice(raw)) {
+                .Ok(text) => .Str(text),
+                .Err(_) => .Bytes(raw),
+            }
+        },
+        'x' => .Bytes(read_long(mut r)?),
+        'T' => .Timestamp(read_u64(mut r)?),
+        'F' => .Table(read_table(mut r, depth)?),
+        'A' => {
+            let n = read_u32(mut r)?.to_u64()
+            let .Some(raw) = r.take(n) else { fail cut_short() }
+            if depth >= MAX_DEPTH { fail bad("an array is nested more than $MAX_DEPTH levels deep") }
+            let inner = std.bytes.Reader.new(raw)
+            let items: Vec<amqp.Value> = []
+            while !inner.is_empty() { items.push(read_value(mut inner, depth + 1)?) }
+            .Array(items)
+        },
+        _ => fail bad("a header has the unknown type $tag"),
+    }
+}
+
+priv fn read_reason(mut r: std.bytes.Reader) -> amqp.CloseReason fails { amqp.Error } {
+    let code = read_u16(mut r)?
+    let text = read_short(mut r)?
+    let class_id = read_u16(mut r)?
+    amqp.CloseReason { code, text, class_id, method_id: read_u16(mut r)? }
+}
+
+/// The two numbers of a method in one: the class in the upper half.
+priv fn id_of(class: u32, method: u32) -> u32 { (class << 16) | method }
+
+/// Reads the payload of a method frame. Fields that nothing uses are skipped.
+pub fn read_method(payload: [u8]) -> Method fails { amqp.Error } {
+    let r = std.bytes.Reader.new(payload)
+    let class = read_u16(mut r)?
+    let number = read_u16(mut r)?
+    match class {
+        10 => read_connection(mut r, number)?,
+        20 => match number {
+            10 => .ChannelOpen,
+            11 => .ChannelOpenOk,
+            20 => .Flow { active: read_u8(mut r)? & 1 != 0 },
+            21 => .FlowOk { active: read_u8(mut r)? & 1 != 0 },
+            40 => .ChannelClose(read_reason(mut r)?),
+            41 => .ChannelCloseOk,
+            _ => fail unknown(class, number),
+        },
+        40 => read_exchange(mut r, number)?,
+        50 => read_queue(mut r, number)?,
+        60 => read_basic(mut r, number)?,
+        85 => match number {
+            10 => .ConfirmSelect,
+            11 => .ConfirmSelectOk,
+            _ => fail unknown(class, number),
+        },
+        90 => match number {
+            10 => .TxSelect,
+            11 => .TxSelectOk,
+            20 => .TxCommit,
+            21 => .TxCommitOk,
+            30 => .TxRollback,
+            31 => .TxRollbackOk,
+            _ => fail unknown(class, number),
+        },
+        _ => fail unknown(class, number),
+    }
+}
+
+priv fn unknown(class: u16, method: u16) -> amqp.Error { bad("the unknown method $class.$method") }
+
+priv fn read_connection(mut r: std.bytes.Reader, number: u16) -> Method fails { amqp.Error } {
+    match number {
+        10 => {
+            let version_major = read_u8(mut r)?
+            let version_minor = read_u8(mut r)?
+            let server_properties = read_table(mut r)?
+            let mechanisms = std.text.from_utf8_lossy(read_long(mut r)?)
+            .Start { version_major, version_minor, server_properties, mechanisms, locales: std.text.from_utf8_lossy(read_long(mut r)?) }
+        },
+        11 => {
+            let client_properties = read_table(mut r)?
+            let mechanism = read_short(mut r)?
+            let response = read_long(mut r)?
+            .StartOk { client_properties, mechanism, response, locale: read_short(mut r)? }
+        },
+        20 => .Secure,
+        30 | 31 => {
+            let channel_max = read_u16(mut r)?
+            let frame_max = read_u32(mut r)?
+            let heartbeat = read_u16(mut r)?
+            if number == 30 { .Tune { channel_max, frame_max, heartbeat } } else { .TuneOk { channel_max, frame_max, heartbeat } }
+        },
+        40 => .Open { vhost: read_short(mut r)? },
+        41 => .OpenOk,
+        50 => .Close(read_reason(mut r)?),
+        51 => .CloseOk,
+        60 => .Blocked { reason: read_short(mut r)? },
+        61 => .Unblocked,
+        _ => fail unknown(10, number),
+    }
+}
+
+priv fn read_exchange(mut r: std.bytes.Reader, number: u16) -> Method fails { amqp.Error } {
+    match number {
+        10 => {
+            let _ = read_u16(mut r)?
+            let exchange = read_short(mut r)?
+            let kind = read_short(mut r)?
+            let bits = read_u8(mut r)?
+            .ExchangeDeclare {
+                exchange, kind, passive: bits & 1 != 0, durable: bits & 2 != 0, auto_delete: bits & 4 != 0, internal: bits & 8 != 0,
+                arguments: read_table(mut r)?,
+            }
+        },
+        11 => .ExchangeDeclareOk,
+        20 => {
+            let _ = read_u16(mut r)?
+            let exchange = read_short(mut r)?
+            .ExchangeDelete { exchange, if_unused: read_u8(mut r)? & 1 != 0 }
+        },
+        21 => .ExchangeDeleteOk,
+        30 | 40 => {
+            let _ = read_u16(mut r)?
+            let destination = read_short(mut r)?
+            let source = read_short(mut r)?
+            let routing_key = read_short(mut r)?
+            let _ = read_u8(mut r)?
+            let arguments = read_table(mut r)?
+            if number == 30 { .ExchangeBind { destination, source, routing_key, arguments } } else { .ExchangeUnbind { destination, source, routing_key, arguments } }
+        },
+        31 => .ExchangeBindOk,
+        51 => .ExchangeUnbindOk,
+        _ => fail unknown(40, number),
+    }
+}
+
+priv fn read_queue(mut r: std.bytes.Reader, number: u16) -> Method fails { amqp.Error } {
+    match number {
+        10 => {
+            let _ = read_u16(mut r)?
+            let queue = read_short(mut r)?
+            let bits = read_u8(mut r)?
+            .QueueDeclare { queue, passive: bits & 1 != 0, durable: bits & 2 != 0, exclusive: bits & 4 != 0, auto_delete: bits & 8 != 0, arguments: read_table(mut r)? }
+        },
+        11 => {
+            let queue = read_short(mut r)?
+            let message_count = read_u32(mut r)?
+            .QueueDeclareOk { queue, message_count, consumer_count: read_u32(mut r)? }
+        },
+        20 | 50 => {
+            let _ = read_u16(mut r)?
+            let queue = read_short(mut r)?
+            let exchange = read_short(mut r)?
+            let routing_key = read_short(mut r)?
+            // `queue.unbind` has no `nowait`.
+            if number == 20 { let _ = read_u8(mut r)? }
+            let arguments = read_table(mut r)?
+            if number == 20 { .QueueBind { queue, exchange, routing_key, arguments } } else { .QueueUnbind { queue, exchange, routing_key, arguments } }
+        },
+        21 => .QueueBindOk,
+        30 => {
+            let _ = read_u16(mut r)?
+            .QueuePurge { queue: read_short(mut r)? }
+        },
+        31 => .QueuePurgeOk { message_count: read_u32(mut r)? },
+        40 => {
+            let _ = read_u16(mut r)?
+            let queue = read_short(mut r)?
+            let bits = read_u8(mut r)?
+            .QueueDelete { queue, if_unused: bits & 1 != 0, if_empty: bits & 2 != 0 }
+        },
+        41 => .QueueDeleteOk { message_count: read_u32(mut r)? },
+        51 => .QueueUnbindOk,
+        _ => fail unknown(50, number),
+    }
+}
+
+priv fn read_basic(mut r: std.bytes.Reader, number: u16) -> Method fails { amqp.Error } {
+    match number {
+        10 => {
+            let _ = read_u32(mut r)?
+            let prefetch_count = read_u16(mut r)?
+            .Qos { prefetch_count, global: read_u8(mut r)? & 1 != 0 }
+        },
+        11 => .QosOk,
+        20 => {
+            let _ = read_u16(mut r)?
+            let queue = read_short(mut r)?
+            let consumer_tag = read_short(mut r)?
+            let bits = read_u8(mut r)?
+            .Consume { queue, consumer_tag, no_ack: bits & 2 != 0, exclusive: bits & 4 != 0, arguments: read_table(mut r)? }
+        },
+        21 => .ConsumeOk { consumer_tag: read_short(mut r)? },
+        30 => {
+            let consumer_tag = read_short(mut r)?
+            .Cancel { consumer_tag, nowait: read_u8(mut r)? & 1 != 0 }
+        },
+        31 => .CancelOk { consumer_tag: read_short(mut r)? },
+        40 => {
+            let _ = read_u16(mut r)?
+            let exchange = read_short(mut r)?
+            let routing_key = read_short(mut r)?
+            .Publish { exchange, routing_key, mandatory: read_u8(mut r)? & 1 != 0 }
+        },
+        50 => {
+            let code = read_u16(mut r)?
+            let text = read_short(mut r)?
+            let exchange = read_short(mut r)?
+            .Return { code, text, exchange, routing_key: read_short(mut r)? }
+        },
+        60 => {
+            let consumer_tag = read_short(mut r)?
+            let delivery_tag = read_u64(mut r)?
+            let redelivered = read_u8(mut r)? & 1 != 0
+            let exchange = read_short(mut r)?
+            .Deliver { consumer_tag, delivery_tag, redelivered, exchange, routing_key: read_short(mut r)? }
+        },
+        70 => {
+            let _ = read_u16(mut r)?
+            let queue = read_short(mut r)?
+            .Get { queue, no_ack: read_u8(mut r)? & 1 != 0 }
+        },
+        71 => {
+            let delivery_tag = read_u64(mut r)?
+            let redelivered = read_u8(mut r)? & 1 != 0
+            let exchange = read_short(mut r)?
+            let routing_key = read_short(mut r)?
+            .GetOk { delivery_tag, redelivered, exchange, routing_key, message_count: read_u32(mut r)? }
+        },
+        72 => .GetEmpty,
+        80 => {
+            let delivery_tag = read_u64(mut r)?
+            .Ack { delivery_tag, multiple: read_u8(mut r)? & 1 != 0 }
+        },
+        90 => {
+            let delivery_tag = read_u64(mut r)?
+            .Reject { delivery_tag, requeue: read_u8(mut r)? & 1 != 0 }
+        },
+        120 => {
+            let delivery_tag = read_u64(mut r)?
+            let bits = read_u8(mut r)?
+            .Nack { delivery_tag, multiple: bits & 1 != 0, requeue: bits & 2 != 0 }
+        },
+        _ => fail unknown(60, number),
+    }
+}
+
+/// Reads the payload of a header frame: the size of the body, and the message's properties.
+pub fn read_header(payload: [u8]) -> (u64, amqp.Properties) fails { amqp.Error } {
+    let r = std.bytes.Reader.new(payload)
+    let class = read_u16(mut r)?
+    if class != CLASS_BASIC { fail bad("a message of the unknown class $class") }
+    let _ = read_u16(mut r)?
+    let size = read_u64(mut r)?
+    let flags = read_u16(mut r)?
+    if flags & 1 != 0 { fail bad("a message has more properties than AMQP defines") }
+    let p = amqp.Properties {}
+    if flags & 0x8000 != 0 { p.content_type = .Some(read_short(mut r)?) }
+    if flags & 0x4000 != 0 { p.content_encoding = .Some(read_short(mut r)?) }
+    if flags & 0x2000 != 0 { p.headers = read_table(mut r)? }
+    if flags & 0x1000 != 0 { p.delivery_mode = .Some(if read_u8(mut r)? == 2 { .Persistent } else { .Transient }) }
+    if flags & 0x0800 != 0 { p.priority = .Some(read_u8(mut r)?) }
+    if flags & 0x0400 != 0 { p.correlation_id = .Some(read_short(mut r)?) }
+    if flags & 0x0200 != 0 { p.reply_to = .Some(read_short(mut r)?) }
+    if flags & 0x0100 != 0 { p.expiration = .Some(read_short(mut r)?) }
+    if flags & 0x0080 != 0 { p.message_id = .Some(read_short(mut r)?) }
+    if flags & 0x0040 != 0 { p.timestamp = .Some(read_u64(mut r)?) }
+    if flags & 0x0020 != 0 { p.kind = .Some(read_short(mut r)?) }
+    if flags & 0x0010 != 0 { p.user_id = .Some(read_short(mut r)?) }
+    if flags & 0x0008 != 0 { p.app_id = .Some(read_short(mut r)?) }
+    // 0x0004 is the unused cluster id, which comes last.
+    (size, p)
+}
+
+// ---- Writing ----
+
+priv fn write_short(mut out: std.bytes.Bytes, text: str) fails { amqp.Error } {
+    if text.len() > 255 { fail .Argument("names, keys and short properties have at most 255 bytes, not ${text.len()}") }
+    out.push_byte(text.len().to_u8())
+    out.push_str(text)
+}
+
+priv fn write_long(mut out: std.bytes.Bytes, bytes: [u8]) fails { amqp.Error } {
+    if bytes.len() > std.u32.MAX.to_u64() { fail .Argument("a value of ${bytes.len()} bytes is too long") }
+    out.push_u32_be(bytes.len().to_u32())
+    out.push_bytes(bytes)
+}
+
+priv fn write_table(mut out: std.bytes.Bytes, t: amqp.Table) fails { amqp.Error } {
+    let at = out.len()
+    out.push_u32_be(0)
+    for field in t.fields() {
+        write_short(mut out, field.name)?
+        write_value(mut out, field.value)?
+    }
+    out.put_u32_be(at, (out.len() - at - 4).to_u32())
+}
+
+priv fn write_value(mut out: std.bytes.Bytes, v: amqp.Value) fails { amqp.Error } {
+    match v {
+        .Null => out.push_byte('V'),
+        .Bool(x) => { out.push_byte('t'); out.push_byte(if x { 1 } else { 0 }) },
+        .I8(x) => { out.push_byte('b'); out.push_byte((x.to_i64() & 0xFF).to_u8()) },
+        .U8(x) => { out.push_byte('B'); out.push_byte(x) },
+        .I16(x) => { out.push_byte('s'); out.push_u16_be((x.to_i64() & 0xFFFF).to_u16()) },
+        .U16(x) => { out.push_byte('u'); out.push_u16_be(x) },
+        .I32(x) => { out.push_byte('I'); out.push_u32_be(x.cast_unsigned()) },
+        .U32(x) => { out.push_byte('i'); out.push_u32_be(x) },
+        .I64(x) => { out.push_byte('l'); out.push_u64_be(x.cast_unsigned()) },
+        .F32(x) => { out.push_byte('f'); out.push_u32_be(std.f32.to_bits(x)) },
+        .F64(x) => { out.push_byte('d'); out.push_u64_be(std.f64.to_bits(x)) },
+        .Decimal(x) => { out.push_byte('D'); out.push_byte(x.scale); out.push_u32_be(x.value.cast_unsigned()) },
+        .Str(x) => { out.push_byte('S'); write_long(mut out, x)? },
+        .Bytes(x) => { out.push_byte('x'); write_long(mut out, x)? },
+        .Timestamp(x) => { out.push_byte('T'); out.push_u64_be(x) },
+        .Table(x) => { out.push_byte('F'); write_table(mut out, x)? },
+        .Array(items) => {
+            out.push_byte('A')
+            let at = out.len()
+            out.push_u32_be(0)
+            for item in items { write_value(mut out, item)? }
+            out.put_u32_be(at, (out.len() - at - 4).to_u32())
+        },
+    }
+}
+
+priv fn write_reason(mut out: std.bytes.Bytes, why: amqp.CloseReason) fails { amqp.Error } {
+    out.push_u16_be(why.code)
+    write_short(mut out, why.text)?
+    out.push_u16_be(why.class_id)
+    out.push_u16_be(why.method_id)
+}
+
+/// Up to four flags in one byte, the first one lowest.
+priv fn bits(a: bool, b: bool = false, c: bool = false, d: bool = false) -> u8 {
+    (if a { 1u8 } else { 0 }) | (if b { 2u8 } else { 0 }) | (if c { 4u8 } else { 0 }) | (if d { 8u8 } else { 0 })
+}
+
+/// Starts a frame, whose size [[finish_frame]] fills in.
+priv fn start_frame(mut out: std.bytes.Bytes, kind: u8, channel: u16) -> u64 {
+    let at = out.len()
+    out.push_byte(kind)
+    out.push_u16_be(channel)
+    out.push_u32_be(0)
+    at
+}
+
+priv fn finish_frame(mut out: std.bytes.Bytes, at: u64, most: u64) fails { amqp.Error } {
+    let size = out.len() - at - HEAD_LEN
+    // Methods and headers can't be split over several frames.
+    if size + OVERHEAD > most { fail .Argument("the names, arguments and headers take ${size} bytes, and one frame holds ${most - OVERHEAD}") }
+    out.put_u32_be(at + 3, size.to_u32())
+    out.push_byte(FRAME_END)
+}
+
+pub fn write_heartbeat(mut out: std.bytes.Bytes) { out.push_bytes([FRAME_HEARTBEAT, 0, 0, 0, 0, 0, 0, FRAME_END]) }
+
+/// Adds a method frame to `out`. If it fails, `out` is as it was.
+pub fn write_method(mut out: std.bytes.Bytes, channel: u16, m: Method, most: u64) fails { amqp.Error } {
+    let at = start_frame(mut out, FRAME_METHOD, channel)
+    let written: Result<(), amqp.Error> = try {
+        write_fields(mut out, m)?
+        finish_frame(mut out, at, most)?
+        .Ok(())
+    } catch { e => .Err(e) }
+    if written is .Err(e) {
+        out.truncate(at)
+        fail e.clone()
+    }
+}
+
+priv fn head(mut out: std.bytes.Bytes, class: u16, method: u16) {
+    out.push_u16_be(class)
+    out.push_u16_be(method)
+}
+
+/// Like [[head]], with the unused field that many methods start with.
+priv fn head_reserved(mut out: std.bytes.Bytes, class: u16, method: u16) {
+    head(mut out, class, method)
+    out.push_u16_be(0)
+}
+
+priv fn write_fields(mut out: std.bytes.Bytes, m: Method) fails { amqp.Error } {
+    match m {
+        .Start { version_major, version_minor, server_properties, mechanisms, locales } => {
+            head(mut out, 10, 10)
+            out.push_byte(version_major)
+            out.push_byte(version_minor)
+            write_table(mut out, server_properties)?
+            write_long(mut out, mechanisms)?
+            write_long(mut out, locales)?
+        },
+        .StartOk { client_properties, mechanism, response, locale } => {
+            head(mut out, 10, 11)
+            write_table(mut out, client_properties)?
+            write_short(mut out, mechanism)?
+            write_long(mut out, response)?
+            write_short(mut out, locale)?
+        },
+        .Secure => { head(mut out, 10, 20); out.push_u32_be(0) },
+        .Tune { channel_max, frame_max, heartbeat } => {
+            head(mut out, 10, 30)
+            out.push_u16_be(channel_max)
+            out.push_u32_be(frame_max)
+            out.push_u16_be(heartbeat)
+        },
+        .TuneOk { channel_max, frame_max, heartbeat } => {
+            head(mut out, 10, 31)
+            out.push_u16_be(channel_max)
+            out.push_u32_be(frame_max)
+            out.push_u16_be(heartbeat)
+        },
+        .Open { vhost } => {
+            head(mut out, 10, 40)
+            write_short(mut out, vhost)?
+            out.push_byte(0)
+            out.push_byte(0)
+        },
+        .OpenOk => { head(mut out, 10, 41); out.push_byte(0) },
+        .Close(why) => { head(mut out, 10, 50); write_reason(mut out, why)? },
+        .CloseOk => head(mut out, 10, 51),
+        .Blocked { reason } => { head(mut out, 10, 60); write_short(mut out, reason)? },
+        .Unblocked => head(mut out, 10, 61),
+        .ChannelOpen => { head(mut out, 20, 10); out.push_byte(0) },
+        .ChannelOpenOk => { head(mut out, 20, 11); out.push_u32_be(0) },
+        .Flow { active } => { head(mut out, 20, 20); out.push_byte(bits(active)) },
+        .FlowOk { active } => { head(mut out, 20, 21); out.push_byte(bits(active)) },
+        .ChannelClose(why) => { head(mut out, 20, 40); write_reason(mut out, why)? },
+        .ChannelCloseOk => head(mut out, 20, 41),
+        .ExchangeDeclare { exchange, kind, passive, durable, auto_delete, internal, arguments } => {
+            head_reserved(mut out, 40, 10)
+            write_short(mut out, exchange)?
+            write_short(mut out, kind)?
+            out.push_byte(bits(passive, durable, auto_delete, internal))
+            write_table(mut out, arguments)?
+        },
+        .ExchangeDeclareOk => head(mut out, 40, 11),
+        .ExchangeDelete { exchange, if_unused } => {
+            head_reserved(mut out, 40, 20)
+            write_short(mut out, exchange)?
+            out.push_byte(bits(if_unused))
+        },
+        .ExchangeDeleteOk => head(mut out, 40, 21),
+        .ExchangeBind { destination, source, routing_key, arguments } => write_exchange_binding(mut out, 30, destination, source, routing_key, arguments)?,
+        .ExchangeBindOk => head(mut out, 40, 31),
+        .ExchangeUnbind { destination, source, routing_key, arguments } => write_exchange_binding(mut out, 40, destination, source, routing_key, arguments)?,
+        .ExchangeUnbindOk => head(mut out, 40, 51),
+        .QueueDeclare { queue, passive, durable, exclusive, auto_delete, arguments } => {
+            head_reserved(mut out, 50, 10)
+            write_short(mut out, queue)?
+            out.push_byte(bits(passive, durable, exclusive, auto_delete))
+            write_table(mut out, arguments)?
+        },
+        .QueueDeclareOk { queue, message_count, consumer_count } => {
+            head(mut out, 50, 11)
+            write_short(mut out, queue)?
+            out.push_u32_be(message_count)
+            out.push_u32_be(consumer_count)
+        },
+        .QueueBind { queue, exchange, routing_key, arguments } => {
+            head_reserved(mut out, 50, 20)
+            write_short(mut out, queue)?
+            write_short(mut out, exchange)?
+            write_short(mut out, routing_key)?
+            out.push_byte(0)
+            write_table(mut out, arguments)?
+        },
+        .QueueBindOk => head(mut out, 50, 21),
+        .QueuePurge { queue } => { head_reserved(mut out, 50, 30); write_short(mut out, queue)?; out.push_byte(0) },
+        .QueuePurgeOk { message_count } => { head(mut out, 50, 31); out.push_u32_be(message_count) },
+        .QueueDelete { queue, if_unused, if_empty } => {
+            head_reserved(mut out, 50, 40)
+            write_short(mut out, queue)?
+            out.push_byte(bits(if_unused, if_empty))
+        },
+        .QueueDeleteOk { message_count } => { head(mut out, 50, 41); out.push_u32_be(message_count) },
+        .QueueUnbind { queue, exchange, routing_key, arguments } => {
+            head_reserved(mut out, 50, 50)
+            write_short(mut out, queue)?
+            write_short(mut out, exchange)?
+            write_short(mut out, routing_key)?
+            write_table(mut out, arguments)?
+        },
+        .QueueUnbindOk => head(mut out, 50, 51),
+        .Qos { prefetch_count, global } => {
+            head(mut out, 60, 10)
+            // RabbitMQ has no limit by size, and refuses any but 0.
+            out.push_u32_be(0)
+            out.push_u16_be(prefetch_count)
+            out.push_byte(bits(global))
+        },
+        .QosOk => head(mut out, 60, 11),
+        .Consume { queue, consumer_tag, no_ack, exclusive, arguments } => {
+            head_reserved(mut out, 60, 20)
+            write_short(mut out, queue)?
+            write_short(mut out, consumer_tag)?
+            out.push_byte(bits(false, no_ack, exclusive))
+            write_table(mut out, arguments)?
+        },
+        .ConsumeOk { consumer_tag } => { head(mut out, 60, 21); write_short(mut out, consumer_tag)? },
+        .Cancel { consumer_tag, nowait } => { head(mut out, 60, 30); write_short(mut out, consumer_tag)?; out.push_byte(bits(nowait)) },
+        .CancelOk { consumer_tag } => { head(mut out, 60, 31); write_short(mut out, consumer_tag)? },
+        .Publish { exchange, routing_key, mandatory } => {
+            head_reserved(mut out, 60, 40)
+            write_short(mut out, exchange)?
+            write_short(mut out, routing_key)?
+            out.push_byte(bits(mandatory))
+        },
+        .Return { code, text, exchange, routing_key } => {
+            head(mut out, 60, 50)
+            out.push_u16_be(code)
+            write_short(mut out, text)?
+            write_short(mut out, exchange)?
+            write_short(mut out, routing_key)?
+        },
+        .Deliver { consumer_tag, delivery_tag, redelivered, exchange, routing_key } => {
+            head(mut out, 60, 60)
+            write_short(mut out, consumer_tag)?
+            out.push_u64_be(delivery_tag)
+            out.push_byte(bits(redelivered))
+            write_short(mut out, exchange)?
+            write_short(mut out, routing_key)?
+        },
+        .Get { queue, no_ack } => { head_reserved(mut out, 60, 70); write_short(mut out, queue)?; out.push_byte(bits(no_ack)) },
+        .GetOk { delivery_tag, redelivered, exchange, routing_key, message_count } => {
+            head(mut out, 60, 71)
+            out.push_u64_be(delivery_tag)
+            out.push_byte(bits(redelivered))
+            write_short(mut out, exchange)?
+            write_short(mut out, routing_key)?
+            out.push_u32_be(message_count)
+        },
+        .GetEmpty => { head(mut out, 60, 72); out.push_byte(0) },
+        .Ack { delivery_tag, multiple } => { head(mut out, 60, 80); out.push_u64_be(delivery_tag); out.push_byte(bits(multiple)) },
+        .Reject { delivery_tag, requeue } => { head(mut out, 60, 90); out.push_u64_be(delivery_tag); out.push_byte(bits(requeue)) },
+        .Nack { delivery_tag, multiple, requeue } => { head(mut out, 60, 120); out.push_u64_be(delivery_tag); out.push_byte(bits(multiple, requeue)) },
+        .ConfirmSelect => { head(mut out, 85, 10); out.push_byte(0) },
+        .ConfirmSelectOk => head(mut out, 85, 11),
+        .TxSelect => head(mut out, 90, 10),
+        .TxSelectOk => head(mut out, 90, 11),
+        .TxCommit => head(mut out, 90, 20),
+        .TxCommitOk => head(mut out, 90, 21),
+        .TxRollback => head(mut out, 90, 30),
+        .TxRollbackOk => head(mut out, 90, 31),
+    }
+}
+
+priv fn write_exchange_binding(mut out: std.bytes.Bytes, method: u16, destination: str, source: str, routing_key: str, arguments: amqp.Table) fails { amqp.Error } {
+    head_reserved(mut out, 40, method)
+    write_short(mut out, destination)?
+    write_short(mut out, source)?
+    write_short(mut out, routing_key)?
+    out.push_byte(0)
+    write_table(mut out, arguments)?
+}
+
+/// Adds a whole message to `out`: the method that announces it, its properties, and its body in as
+/// many frames as it takes. If it fails, `out` is as it was.
+pub fn write_message(mut out: std.bytes.Bytes, channel: u16, m: Method, p: amqp.Properties, body: [u8], most: u64) fails { amqp.Error } {
+    let start = out.len()
+    write_method(mut out, channel, m, most)?
+    let at = start_frame(mut out, FRAME_HEADER, channel)
+    let written: Result<(), amqp.Error> = try {
+        write_properties(mut out, p, body.len())?
+        finish_frame(mut out, at, most)?
+        .Ok(())
+    } catch { e => .Err(e) }
+    if written is .Err(e) {
+        out.truncate(start)
+        fail e.clone()
+    }
+    let room = most - OVERHEAD
+    let from: u64 = 0
+    while from < body.len() {
+        let to = std.num.min(from + room, body.len())
+        out.push_byte(FRAME_BODY)
+        out.push_u16_be(channel)
+        out.push_u32_be((to - from).to_u32())
+        out.push_bytes(body[from..to])
+        out.push_byte(FRAME_END)
+        from = to
+    }
+}
+
+priv fn write_properties(mut out: std.bytes.Bytes, p: amqp.Properties, size: u64) fails { amqp.Error } {
+    out.push_u16_be(CLASS_BASIC)
+    out.push_u16_be(0)
+    out.push_u64_be(size)
+    let at = out.len()
+    let flags: u16 = 0
+    out.push_u16_be(0)
+    if p.content_type is .Some(x) { flags |= 0x8000; write_short(mut out, x)? }
+    if p.content_encoding is .Some(x) { flags |= 0x4000; write_short(mut out, x)? }
+    if !p.headers.is_empty() { flags |= 0x2000; write_table(mut out, p.headers)? }
+    if p.delivery_mode is .Some(x) { flags |= 0x1000; out.push_byte(if x is .Persistent { 2 } else { 1 }) }
+    if p.priority is .Some(x) { flags |= 0x0800; out.push_byte(x) }
+    if p.correlation_id is .Some(x) { flags |= 0x0400; write_short(mut out, x)? }
+    if p.reply_to is .Some(x) { flags |= 0x0200; write_short(mut out, x)? }
+    if p.expiration is .Some(x) { flags |= 0x0100; write_short(mut out, x)? }
+    if p.message_id is .Some(x) { flags |= 0x0080; write_short(mut out, x)? }
+    if p.timestamp is .Some(x) { flags |= 0x0040; out.push_u64_be(x) }
+    if p.kind is .Some(x) { flags |= 0x0020; write_short(mut out, x)? }
+    if p.user_id is .Some(x) { flags |= 0x0010; write_short(mut out, x)? }
+    if p.app_id is .Some(x) { flags |= 0x0008; write_short(mut out, x)? }
+    out.put_u16_be(at, flags)
+}

@@ -1,0 +1,280 @@
+/// What a [[amqp.Fake]] can do besides answering like a server. `scenario_tests.blood` compares its
+/// answers with RabbitMQ's.
+namespace amqp.tests
+
+test "the fake counts what waits and what is open" {
+    provide { std.sys.Host } {
+        let fake = amqp.Fake.new()
+        defer fake.close()
+        let connection = fake.connect()?
+        defer connection.close()
+        let ch = connection.create_channel()?
+        defer ch.close()
+        assert fake.ready("jobs") == .None && fake.unacked("jobs") == .None
+        let _ = ch.queue_declare("jobs")?
+        for i in 0..3u64 { let _ = ch.publish("", "jobs", "$i")? }
+        assert ch.get("jobs")? is .Some(m) && m.delivery_tag == 1
+        assert fake.ready("jobs") == .Some(2) && fake.unacked("jobs") == .Some(1)
+    }
+}
+
+test "the fake breaks connections, and keeps its queues" {
+    provide { std.sys.Host } {
+        let fake = amqp.Fake.new()
+        defer fake.close()
+        let first = fake.connect()?
+        defer first.close()
+        let ch = first.create_channel()?
+        defer ch.close()
+        ch.confirm_select()?
+        let _ = ch.queue_declare("jobs")?
+        let _ = ch.publish("", "jobs", "job")?
+        ch.wait_for_confirms()?
+        let consumer = ch.consume("jobs")?
+        let .Some(m) = consumer.next()? else { fail amqp.Error.Protocol("no message") }
+        fake.disconnect()
+        assert (try consumer.next()) is .Err(e) && e.is_connection_lost() && e.is_recoverable()
+        assert (try ch.ack(m)) is .Err(.Network { .. }) && !first.is_open()
+
+        let second = fake.connect()?
+        defer second.close()
+        let again = second.create_channel()?
+        defer again.close()
+        assert again.get("jobs")? is .Some(d) && d.redelivered && (try again.ack(m)) is .Err(.Argument(_))
+    }
+}
+
+test "a blocked server refuses messages, and says when it is over" {
+    provide { std.sys.Host } {
+        let fake = amqp.Fake.new()
+        defer fake.close()
+        let connection = fake.connect()?
+        defer connection.close()
+        let ch = connection.create_channel()?
+        defer ch.close()
+        let _ = ch.queue_declare("jobs")?
+        fake.block("low on memory")
+        assert connection.next_event(1000)? == .Some(.Blocked { reason: "low on memory" })
+        assert connection.blocked() == .Some("low on memory")
+        fake.unblock()
+        assert connection.next_event(1000)? == .Some(.Unblocked) && connection.blocked() == .None
+        assert connection.next_event(10)? == .None
+        let _ = ch.publish("", "jobs", "x")?
+        assert fake.ready("jobs") == .Some(1)
+    }
+}
+
+fn unblock_later(fake: amqp.Fake) needs { std.sys.Clock } {
+    std.sys.Clock.sleep(std.time.millis(100))
+    fake.unblock()
+}
+
+test "publishing waits for a blocked server, but not for ever" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let fake = amqp.Fake.new()
+        defer fake.close()
+        let connection = fake.connect()?
+        defer connection.close()
+        let ch = connection.create_channel()?
+        defer ch.close()
+        let _ = ch.queue_declare("jobs")?
+        fake.block("low on disk space")
+        // Reads the notice.
+        let _ = connection.next_event(1000)?
+        let _ = all { ch.publish("", "jobs", "patient")?, unblock_later(fake) }
+        assert fake.ready("jobs") == .Some(1)
+        assert connection.next_event(1000)? == .Some(.Unblocked)
+        fake.block("low on disk space")
+        assert connection.next_event(1000)? is .Some(.Blocked { .. })
+        // A fake's calls take at most five seconds.
+        assert (try ch.publish("", "jobs", "late")) == .Err(.Blocked { reason: "low on disk space" })
+        assert fake.ready("jobs") == .Some(1)
+    }
+}
+
+test "the fake can refuse messages" {
+    provide { std.sys.Host } {
+        let fake = amqp.Fake.new()
+        defer fake.close()
+        let connection = fake.connect()?
+        defer connection.close()
+        let ch = connection.create_channel()?
+        defer ch.close()
+        let _ = ch.queue_declare("jobs")?
+        ch.confirm_select()?
+        fake.nack_next(2)
+        for i in 0..4u64 { let _ = ch.publish("", "jobs", "$i")? }
+        assert (try ch.wait_for_confirms()) is .Err(.Nacked(tags)) && tags == [1, 2]
+        ch.wait_for_confirms()?
+        assert (try ch.wait_for_confirm(2)) is .Err(.Nacked(tags)) && tags == [2]
+        assert fake.ready("jobs") == .Some(2) && ch.unconfirmed().is_empty()
+        fake.nack_next()
+        let tag = ch.publish("", "jobs", "x")?
+        for _ in 0..2 { assert tag == 5 && (try ch.wait_for_confirm(tag)) is .Err(.Nacked(tags)) && tags == [5] }
+    }
+}
+
+test "what the fake doesn't have is refused, not ignored" {
+    provide { std.sys.Host } {
+        let fake = amqp.Fake.new()
+        defer fake.close()
+        for i in 0..2 {
+            let connection = fake.connect()?
+            defer connection.close()
+            let ch = connection.create_channel()?
+            defer ch.close()
+            let refused = if i == 0 { try ch.tx_select() } else { try ch.exchange_declare("h", "headers") }
+            assert refused is .Err(.ConnectionClosed(why)) && why.text.contains("amqp.Fake")
+        }
+    }
+}
+
+test "topic patterns" {
+    let fits = [
+        ("#", ""), ("#", "a.b"), ("*", "a"), ("a.*", "a.b"), ("a.#", "a"), ("a.#", "a.b.c"), ("#.c", "a.b.c"), ("*.b.#", "a.b"), ("a.#.d", "a.d"), ("a.#.d", "a.b.c.d"), ("a.b", "a.b"),
+    ]
+    for (pattern, key) in fits { assert amqp.internal.broker.matches_topic(pattern, key) }
+    for (pattern, key) in [("*", ""), ("*", "a.b"), ("a.*", "a"), ("a.b", "a.c"), ("#.c", "a.b"), ("a.*.c", "a.c")] {
+        assert !amqp.internal.broker.matches_topic(pattern, key)
+    }
+}
+
+test "consumers take turns, unless only one may be active" {
+    provide { std.sys.Host } {
+        let fake = amqp.Fake.new()
+        defer fake.close()
+        let connection = fake.connect()?
+        defer connection.close()
+        for single in [false, true] {
+            let ch = connection.create_channel()?
+            defer ch.close()
+            let q = temporary(ch, amqp.Table.new().with("x-single-active-consumer", single))?
+            let a = ch.consume(q, amqp.ConsumeOptions { consumer_tag: "a" })?
+            let b = ch.consume(q, amqp.ConsumeOptions { consumer_tag: "b" })?
+            for i in 0..4u64 { let _ = ch.publish("", q, "$i")? }
+            let got: Vec<u64> = [0, 0]
+            while a.next_timeout(20)? is .Some(_) { got[0] += 1 }
+            while b.next_timeout(20)? is .Some(_) { got[1] += 1 }
+            assert got == (if single { [4, 0] } else { [2, 2] })
+        }
+    }
+}
+
+test "the numbers of closed channels are used again" {
+    provide { std.sys.Host } {
+        let fake = amqp.Fake.new()
+        defer fake.close()
+        let connection = fake.connect()?
+        defer connection.close()
+        // The fake allows 2047 at once.
+        for _ in 0..5000 { connection.create_channel()?.close() }
+        assert connection.is_open()
+    }
+}
+
+fn fetch_slowly(connection: amqp.Connection) -> u64 needs { amqp.Io } fails { amqp.Error } {
+    let ch = connection.create_channel()?
+    defer ch.close()
+    let q = temporary(ch)?
+    let megabyte: Vec<u8> = [0u8 for _ in 0..1_048_576]
+    for _ in 0..90 { let _ = ch.publish("", q, megabyte)? }
+    // Without a prefetch limit, all of it comes at once, which is more than a connection holds.
+    let consumer = ch.consume(q)?
+    std.sys.Clock.sleep(std.time.millis(200))
+    let got: u64 = 0
+    while got < 90 {
+        let .Some(d) = consumer.next()? else { break }
+        got += 1
+        ch.ack(d)?
+    }
+    got
+}
+
+fn run_and_fetch(connection: amqp.Connection) -> u64 needs { amqp.Io, std.tasks.Tasks } fails { amqp.Error } {
+    let got: Result<u64, amqp.Error> = scope {
+        let serving = fork { connection.run() ?? () }
+        let got = try fetch_slowly(connection)
+        serving.cancel()
+        got
+    }
+    match move got {
+        .Ok(n) => n,
+        .Err(e) => fail e,
+    }
+}
+
+test "a consumer that falls far behind still gets everything" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let fake = amqp.Fake.new()
+        defer fake.close()
+        let connection = fake.connect()?
+        defer connection.close()
+        assert run_and_fetch(connection)? == 90
+    }
+}
+
+test "a reused consumer tag keeps the old inbox and acknowledgement mode separate" {
+    provide { std.sys.Host } {
+        let fake = amqp.Fake.new()
+        defer fake.close()
+        let conn = fake.connect()?
+        defer conn.close()
+        let ch = conn.create_channel()?
+        defer ch.close()
+        let _ = ch.queue_declare("first")?
+        let _ = ch.queue_declare("second")?
+        let old = ch.consume("first", amqp.ConsumeOptions { consumer_tag: "worker" })?
+        let _ = ch.publish("", "first", "old")?
+        ch.cancel(old.tag())?
+        let current = ch.consume("second", amqp.ConsumeOptions { consumer_tag: "worker", no_ack: true })?
+        let _ = ch.publish("", "second", "new")?
+        assert current.next_timeout(100)? is .Some(d) && text_of(d) == "new"
+        let .Some(m) = old.next_timeout(100)? else { assert false; return }
+        assert text_of(m) == "old"
+        ch.ack(m)?
+        assert old.is_cancelled() && old.next()? == .None && !current.is_cancelled()
+    }
+}
+
+test "waiting requires confirms and a valid publish number" {
+    provide { std.sys.Host } {
+        let fake = amqp.Fake.new()
+        defer fake.close()
+        let conn = fake.connect()?
+        defer conn.close()
+        let ch = conn.create_channel()?
+        defer ch.close()
+        assert ch.publish("", "missing", "x")? == 0
+        assert (try ch.wait_for_confirms()) is .Err(.Argument(_))
+        assert (try ch.wait_for_confirm(99)) is .Err(.Argument(_))
+        let ready = conn.create_confirm_channel()?
+        defer ready.close()
+        ready.wait_for_confirms()?
+        for tag in [0u64, 99] { assert (try ready.wait_for_confirm(tag)) is .Err(.Argument(_)) }
+        let tag = ready.publish("", "missing", "x")?
+        assert tag == 1
+        ready.wait_for_confirm(tag)?
+        ready.wait_for_confirm(tag)?
+    }
+}
+
+test "delivery and return logs omit application data" {
+    provide { std.sys.Host } {
+        let fake = amqp.Fake.new()
+        defer fake.close()
+        let conn = fake.connect()?
+        defer conn.close()
+        let ch = conn.create_confirm_channel()?
+        defer ch.close()
+        let _ = ch.queue_declare("q")?
+        let props = amqp.Properties { headers: amqp.Table.new().with("private", "hidden") }
+        for key in ["q", "missing"] { let _ = ch.publish("", key, "data", props, true)? }
+        ch.wait_for_confirms()?
+        let .Some(d) = ch.get("q", true)? else { assert false; return }
+        let returns = ch.take_returns()?
+        assert returns.len() == 1
+        for text in ["$d", "${returns[0]}"] {
+            assert text.contains("4 bytes") && !text.contains("hidden") && !text.contains("100, 97")
+        }
+    }
+}

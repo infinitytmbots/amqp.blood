@@ -1,0 +1,78 @@
+/// A stretch of bad network for tests: a proxy between the client and the server that can hold bytes
+/// back and cut connections.
+namespace amqp.tests
+
+priv const PASS: u64 = 0
+/// Nothing gets through from the server.
+priv const DEAF: u64 = 1
+/// Every connection is cut, and new ones are too.
+priv const CUT: u64 = 2
+priv const STOP: u64 = 3
+
+struct Proxy { listener: std.os.Fd, port: u16, mode: std.sync.Atomic<u64>, target: u16, accepted: std.sync.Atomic<u64> }
+
+fn new_proxy(target: u16) -> Proxy needs { std.sys.Net } fails { std.sys.IoError } {
+    let listener: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.from_ip(.V4(std.sys.Ipv4Addr.LOCALHOST), 0), std.sys.ListenOptions {})?
+    errdefer std.sys.Net.close_quiet(move listener)
+    std.sys.Net.set_nonblocking(listener, true)?
+    let port = std.sys.Net.local_port(listener)?
+    Proxy { listener, port, mode: std.sync.Atomic.new(PASS), target, accepted: std.sync.Atomic.new(0) }
+}
+
+fn close_proxy(move p: Proxy) needs { std.sys.Net } {
+    let Proxy { listener, .. } = move p
+    std.sys.Net.close_quiet(move listener)
+}
+
+fn Proxy.set(p: Proxy, mode: u64) { p.mode.store(mode, .Release) }
+
+fn Proxy.now(p: Proxy) -> u64 { if std.tasks.scope_cancelled() { STOP } else { p.mode.load(.Acquire) } }
+
+/// Serves one connection after the other until [[Proxy.set]] says `STOP`.
+fn run_proxy(p: Proxy) needs { std.sys.Net, std.sys.Clock } {
+    while p.now() != STOP {
+        match move (try std.sys.Net.accept_nonblocking(p.listener)) {
+            .Err(_) => std.sys.Clock.sleep(std.time.millis(1)),
+            .Ok(client) => {
+                let _ = p.accepted.fetch_add(1, .AcqRel)
+                match move (try std.sys.Net.connect(std.sys.SocketAddr.from_ip(.V4(std.sys.Ipv4Addr.LOCALHOST), p.target), .None)) {
+                    .Ok(server) => {
+                        if (try std.sys.Net.set_nonblocking(server, true)) is .Ok(_) { p.shuttle(client, server) }
+                        std.sys.Net.close_quiet(move server)
+                    },
+                    .Err(_) => (),
+                }
+                std.sys.Net.close_quiet(move client)
+            },
+        }
+    }
+}
+
+fn Proxy.shuttle(p: Proxy, client: std.os.Fd, server: std.os.Fd) needs { std.sys.Net, std.sys.Clock } {
+    let up = std.bytes.Bytes.new()
+    let down = std.bytes.Bytes.new()
+    while p.now() == PASS || p.now() == DEAF {
+        let moved = carry(client, server, mut up) ?? return
+        let back = if p.now() == PASS { carry(server, client, mut down) ?? return } else { false }
+        if !moved && !back { std.sys.Clock.sleep(std.time.nanos(200_000)) }
+    }
+}
+
+@derive(Copy)
+struct Over {}
+
+/// Moves what there is. False if there was nothing.
+fn carry(from: std.os.Fd, to: std.os.Fd, mut held: std.bytes.Bytes) -> bool needs { std.sys.Net } fails { Over } {
+    if held.len() < 65_536 {
+        match (try std.sys.Net.recv_upto(from, mut held, 65_536)) {
+            .Ok(n) => { if n == 0 { fail Over {} } },
+            .Err(e) => { if !(e.kind is .WouldBlock) { fail Over {} } },
+        }
+    }
+    if held.is_empty() { return false }
+    match (try std.sys.Net.send_from(to, held, 0)) {
+        .Ok(n) => held.consume(n),
+        .Err(e) => { if !(e.kind is .WouldBlock) { fail Over {} } },
+    }
+    true
+}

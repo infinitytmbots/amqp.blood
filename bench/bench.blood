@@ -1,0 +1,71 @@
+/// Usage: URL TASK MESSAGES BODY_BYTES. Prints the seconds it took.
+///
+/// The programs for the other clients do exactly the same.
+namespace bench
+
+fn fill(ch: amqp.Channel, n: u64, body: Vec<u8>) needs { amqp.Io } fails { amqp.Error } {
+    for _ in 0..n { let _ = ch.publish("", "blood_amqp_bench", body)? }
+}
+
+fn work(ch: amqp.Channel, task: str, n: u64, body: Vec<u8>) -> u64 needs { amqp.Io } fails { amqp.Error } {
+    let q = "blood_amqp_bench"
+    let _ = ch.queue_delete(q)?
+    let _ = ch.queue_declare(q)?
+    let from = std.sys.Clock.now()
+    match task {
+        "publish" => {
+            fill(ch, n, body)?
+            // The server handles this last, so it has all messages by then.
+            let _ = ch.queue_declare_passive(q)?
+        },
+        "confirm" => {
+            ch.confirm_select()?
+            from = std.sys.Clock.now()
+            for i in 1..=n {
+                let _ = ch.publish("", q, body)?
+                if i % 1000 == 0 { ch.wait_for_confirms()? }
+            }
+            ch.wait_for_confirms()?
+        },
+        "confirm-each" => {
+            ch.confirm_select()?
+            from = std.sys.Clock.now()
+            for _ in 0..n {
+                let _ = ch.publish("", q, body)?
+                ch.wait_for_confirms()?
+            }
+        },
+        _ => {
+            ch.confirm_select()?
+            fill(ch, n, body)?
+            ch.wait_for_confirms()?
+            ch.qos(300)?
+            from = std.sys.Clock.now()
+            let consumer = ch.consume(q, amqp.ConsumeOptions { no_ack: task == "consume-no-ack" })?
+            let bytes: u64 = 0
+            for _ in 0..n {
+                let .Some(d) = consumer.next()? else { fail .Argument("the consumer was cancelled") }
+                bytes += d.body.len()
+                if task == "consume" { ch.ack(d)? }
+            }
+            if bytes != n * body.len() { fail .Argument("some messages are incomplete") }
+            let _ = ch.queue_declare_passive(q)?
+        },
+    }
+    let took = std.sys.Clock.now() - from
+    let _ = ch.queue_delete(q)?
+    took
+}
+
+pub fn main() fails { std.sys.IoError, amqp.Error, std.Malformed, std.Overflow } {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        let connection = amqp.Connection.connect(args[0])?
+        defer connection.close()
+        let ch = connection.create_channel()?
+        defer ch.close()
+        let body: Vec<u8> = [120u8 for _ in 0..std.num.parse_u64(args[3])?]
+        let ns = work(ch, args[1], std.num.parse_u64(args[2])?, body)?
+        std.sys.Stdio.write_out("${ns.to_f64() / 1000000000.0}\n")?
+    }
+}

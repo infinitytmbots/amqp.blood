@@ -1,0 +1,164 @@
+/// Receiving messages.
+namespace amqp
+
+/// Receives the messages of one queue. Made by [[Channel.consume]].
+pub struct Consumer { priv channel: view Channel, priv tag: str, priv generation: u64 }
+
+/// Limits how many unacknowledged messages the server sends ahead. 0 means no limit.
+///
+/// It counts for each consumer that is started on the channel afterwards. With `global`, it is one
+/// limit for all consumers of the channel together. A channel can have both.
+///
+/// RabbitMQ is phasing `global` out. From 4.3 it counts for each consumer, without a word, unless the
+/// server's configuration has `deprecated_features.permit.global_qos = true`. Then a quorum queue
+/// refuses to be consumed on such a channel, and the server closes the whole connection.
+pub fn Channel.qos(ch: Channel, prefetch_count: u16, global: bool = false) needs { Io } fails { Error } {
+    let _ = channel_call(ch, .Qos { prefetch_count, global }, "setting the prefetch limit")?
+}
+
+/// Starts to receive the messages of a queue.
+///
+/// Set a limit with [[Channel.qos]] first: without one, the server sends everything it has.
+pub fn Channel.consume(ch: Channel, queue: str, options: ConsumeOptions = ConsumeOptions {}) -> Consumer from { ch } needs { Io } fails { Error } {
+    let ConsumeOptions { consumer_tag, no_ack, exclusive, arguments } = options.clone()
+    let answer = channel_ask(ch, .Consume { queue: queue.clone(), consumer_tag, no_ack, exclusive, arguments }, "starting a consumer")?
+    let .Consuming { tag, generation } = move answer else { fail .Protocol("the wrong answer") }
+    Consumer { channel: ch, tag, generation }
+}
+
+/// The name to [[Channel.cancel]] this consumer with.
+pub fn Consumer.tag(c: Consumer) -> str from {} { c.tag.clone() }
+
+/// Waits for the next message. `.None` means that you cancelled the consumer, and that there are no
+/// more messages. If the server cancels it, this fails with [[Error.ConsumerCancelled]] after the last
+/// message.
+///
+/// Acknowledge each message with [[Channel.ack]] once it is handled, or refuse it.
+pub fn Consumer.next(c: Consumer) -> Option<Delivery> needs { Io } fails { Error } {
+    match move next_of(c.channel, c.generation, NO_DEADLINE)? {
+        .Delivery(d) => .Some(d),
+        _ => .None,
+    }
+}
+
+/// Like [[Consumer.next]], but waits at most `wait_ms`. Then `.None` can also mean that nothing came:
+/// see [[Consumer.is_cancelled]].
+pub fn Consumer.next_timeout(c: Consumer, wait_ms: u64) -> Option<Delivery> needs { Io } fails { Error } {
+    match move next_of(c.channel, c.generation, deadline_after(wait_ms))? {
+        .Delivery(d) => .Some(d),
+        _ => .None,
+    }
+}
+
+/// True once the consumer was cancelled and all its messages are fetched.
+pub fn Consumer.is_cancelled(c: Consumer) -> bool {
+    let ch = c.channel
+    ch.core.with { core => is_over(core, ch.id, ch.serial, c.generation) }
+}
+
+priv fn is_over(core: Core, id: u64, serial: u64, generation: u64) -> bool { core.state.with { mut s => s.session.is_over(id, serial, generation) } }
+
+priv fn next_of(ch: Channel, generation: u64, deadline: u64) -> internal.session.Next needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    let got: Result<internal.session.Next, Error> = ch.core.with { core => try await_delivery(core, ch.id, ch.serial, generation, deadline) }
+    match move got {
+        .Ok(next) => next,
+        .Err(e) => fail e,
+    }
+}
+
+priv fn await_delivery(core: Core, id: u64, serial: u64, generation: u64, deadline: u64) -> internal.session.Next needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    loop {
+        let (got, after) = core.state.with { mut s => (try s.session.next_delivery(id, serial, generation), news(mut s)) }
+        core_tell(core, move after)
+        match move got {
+            .Ok(.Wait) => { if !core_wait(core, .Delivery { id, serial, generation }, deadline)? { return .Wait } },
+            .Ok(next) => return next,
+            .Err(e) => fail e.clone(),
+        }
+    }
+}
+
+/// Waits up to `wait_ms` for a message for any consumer of this channel, in the order they arrive.
+/// `.None` means there was none in that time.
+///
+/// This lets one task serve many queues. Use either this or [[Consumer.next]] on a channel, not both.
+pub fn Channel.next_event(ch: Channel, wait_ms: u64) -> Option<ChannelEvent> needs { Io } fails { Error } {
+    let deadline = deadline_after(wait_ms)
+    let got: Result<Option<ChannelEvent>, Error> = ch.core.with { core => try await_any(core, ch.id, ch.serial, deadline) }
+    match move got {
+        .Ok(event) => event,
+        .Err(e) => fail e,
+    }
+}
+
+priv fn await_any(core: Core, id: u64, serial: u64, deadline: u64) -> Option<ChannelEvent> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    loop {
+        let (got, after) = core.state.with { mut s => (try s.session.next_event(id, serial), news(mut s)) }
+        core_tell(core, move after)
+        match move got {
+            .Ok(.Some(event)) => return .Some(event),
+            .Ok(.None) => { if !core_wait(core, .AnyDelivery { id, serial }, deadline)? { return .None } },
+            .Err(e) => fail e.clone(),
+        }
+    }
+}
+
+/// Stops a consumer, whose [[Consumer.next]] then returns `.None`. Messages it has already received can still be fetched and acknowledged.
+pub fn Channel.cancel(ch: Channel, consumer_tag: str) needs { Io } fails { Error } {
+    let _ = channel_call(ch, .Cancel { consumer_tag: consumer_tag.clone(), nowait: false }, "cancelling a consumer")?
+}
+
+/// Takes one message from a queue, or `.None` if it is empty. To receive many, [[Channel.consume]] is
+/// much faster.
+pub fn Channel.get(ch: Channel, queue: str, no_ack: bool = false) -> Option<Delivery> needs { Io } fails { Error } {
+    match move channel_ask(ch, .Get { queue: queue.clone(), no_ack }, "getting a message")? {
+        .Got(d) => .Some(d),
+        _ => .None,
+    }
+}
+
+/// Tells the server that a message is handled, so it can forget it. With `multiple`, this counts for
+/// all earlier messages of the channel too.
+///
+/// Acknowledge each message once, on the channel it came from, and only if it was asked for without
+/// `no_ack`. The server closes the channel otherwise.
+pub fn Channel.ack(ch: Channel, message: Delivery, multiple: bool = false) needs { Io } fails { Error } {
+    ch.answer(message, .Ack { delivery_tag: message.delivery_tag, multiple })?
+}
+
+@derive(Copy, Eq, Show)
+pub struct NackOptions {
+    /// Refuse all earlier messages of the channel too.
+    pub multiple: bool = false,
+    /// Deliver it again, maybe at once and to the same consumer. Without this, it goes to the queue's
+    /// dead-letter exchange, or is dropped. From RabbitMQ 4.3, this doesn't count towards the delivery
+    /// limit of a quorum queue, but [[Channel.reject]] does.
+    pub requeue: bool = true,
+}
+
+/// Refuses a message, and maybe earlier ones.
+pub fn Channel.nack(ch: Channel, message: Delivery, options: NackOptions = NackOptions {}) needs { Io } fails { Error } {
+    ch.answer(message, .Nack { delivery_tag: message.delivery_tag, multiple: options.multiple, requeue: options.requeue })?
+}
+
+/// Refuses one message. With `requeue`, the server delivers it again, maybe at once and to the same
+/// consumer. Without, it goes to the queue's dead-letter exchange, or is dropped.
+pub fn Channel.reject(ch: Channel, message: Delivery, requeue: bool = true) needs { Io } fails { Error } {
+    ch.answer(message, .Reject { delivery_tag: message.delivery_tag, requeue })?
+}
+
+priv fn Channel.answer(ch: Channel, message: Delivery, m: internal.wire.Method) needs { Io } fails { Error } {
+    if message.channel_id != ch.serial { fail .Argument("this message came from another channel, or from before a reconnect") }
+    let told: Result<(), Error> = ch.core.with { core => tell(core, ch.id, ch.serial, m) }
+    if told is .Err(e) { fail e.clone() }
+}
+
+priv fn tell(core: Core, id: u64, serial: u64, m: internal.wire.Method) -> Result<(), Error> needs { std.sys.Net, std.sys.Clock } {
+    let (told, after) = core.state.with { mut s =>
+        let told = try s.session.tell(id, serial, m)
+        flush_or_give_up(mut s)
+        (told, news(mut s))
+    }
+    core_tell(core, move after)
+    told
+}

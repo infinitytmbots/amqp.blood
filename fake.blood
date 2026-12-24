@@ -1,0 +1,160 @@
+/// A stand-in for a RabbitMQ server, for testing code that uses this package.
+namespace amqp
+
+/// A small message broker in memory. It needs no network and no RabbitMQ.
+///
+/// Your code gets real [[Connection]]s to it, so channels, consumers and confirms behave as they do in
+/// production. Queues, bindings, acknowledgements, prefetch limits and dead-lettering work, for
+/// `direct`, `fanout` and `topic` exchanges.
+///
+/// ```blood
+/// let fake = amqp.Fake.new()
+/// defer fake.close()
+/// let connection = fake.connect()?
+/// defer connection.close()
+/// ```
+///
+/// What it doesn't have: `headers` exchanges and transactions, which it refuses, and time limits,
+/// lengths, priorities and logins, which it ignores.
+pub struct Fake { priv shared: std.sync.Shared<std.sync.Mutex<FakeState>> }
+
+priv struct FakeState {
+    priv broker: internal.broker.Broker,
+    /// Wakes whoever waits on a connection.
+    priv wakers: Vec<(u64, std.sys.Waker)>,
+}
+
+/// The client's end of one connection to a [[Fake]].
+priv struct FakeLine { priv shared: std.sync.Shared<std.sync.Mutex<FakeState>>, priv id: u64 }
+
+pub fn Fake.new() -> Fake { Fake { shared: std.sync.Shared.new_mutex(FakeState { broker: internal.broker.Broker.new(), wakers: Vec.new_linear() }) } }
+
+/// Opens a connection. All connections of one fake see the same queues.
+pub fn Fake.connect(f: Fake) -> Connection needs { Io } fails { Error } {
+    let config = Config { host: "fake", timeout_ms: 5_000 }
+    let address = Address { host: "fake", port: config.port }
+    let poll = try { std.sys.Poll.open()? } catch { e => fail io_error(address, e) }
+    let waker = try { poll.waker(std.sys.WAKE_TOKEN)? } catch {
+        e => {
+            close_poll(mut poll)
+            fail io_error(address, e)
+        },
+    }
+    let id = std.sync.Shared.with_mutex(f.shared) { mut s =>
+        let id = s.broker.dial()
+        s.wakers.push_linear((id, waker.share()))
+        id
+    }
+    waker.release()
+    let wire = Wire.Fake { line: FakeLine { shared: f.shared.share(), id } }
+    start(move Link { wire, pump: new_pump(move poll), address }, config, deadline_after(config.connection_timeout_ms))?
+}
+
+/// How many messages wait in a queue for a consumer, or `.None` if there is no such queue.
+pub fn Fake.ready(f: Fake, queue: str) -> Option<u64> {
+    let found = std.sync.Shared.with_mutex(f.shared) { mut s => s.broker.count(queue) }
+    if found is .Some((ready, _)) { .Some(ready) } else { .None }
+}
+
+/// How many messages of a queue are delivered but not acknowledged, or `.None` if there is no such
+/// queue.
+pub fn Fake.unacked(f: Fake, queue: str) -> Option<u64> {
+    let found = std.sync.Shared.with_mutex(f.shared) { mut s => s.broker.count(queue) }
+    if found is .Some((_, open)) { .Some(open) } else { .None }
+}
+
+/// Breaks all open connections, as a failing network does. New ones can be opened.
+pub fn Fake.disconnect(f: Fake) {
+    std.sync.Shared.with_mutex(f.shared) { mut s =>
+        let open = [l.id for l in s.broker.lines]
+        for id in open { s.broker.drop_line(id) }
+        wake_lines(s)
+    }
+}
+
+/// Makes the server take no messages, as RabbitMQ does when it is short of memory, until
+/// [[Fake.unblock]].
+pub fn Fake.block(f: Fake, reason: str) {
+    std.sync.Shared.with_mutex(f.shared) { mut s =>
+        s.broker.set_blocked(.Some(reason.clone()))
+        wake_lines(s)
+    }
+}
+
+pub fn Fake.unblock(f: Fake) {
+    std.sync.Shared.with_mutex(f.shared) { mut s =>
+        s.broker.set_blocked(.None)
+        wake_lines(s)
+    }
+}
+
+/// Refuses the next `count` messages on channels with confirms: see [[Error.Nacked]].
+pub fn Fake.nack_next(f: Fake, count: u64 = 1) { std.sync.Shared.with_mutex(f.shared) { mut s => s.broker.refusals += count } }
+
+/// Close all connections to it first.
+pub fn Fake.close(move f: Fake) {
+    let Fake { shared } = move f
+    release_fake(move shared)
+}
+
+priv fn release_fake(move shared: std.sync.Shared<std.sync.Mutex<FakeState>>) {
+    std.sync.Shared.release_mutex_with(move shared) { move s =>
+        let FakeState { wakers, .. } = move s
+        std.Vec.drain_with(move wakers) { move entry =>
+            let (_, waker) = move entry
+            waker.release()
+        }
+    }
+}
+
+/// Wakes the connections that have something to read.
+priv fn wake_lines(s: FakeState) {
+    for line in s.broker.lines {
+        if !line.has_news() { continue }
+        for entry in s.wakers { if entry.0 == line.id { entry.1.wake() } }
+    }
+}
+
+/// Takes in what the client sends.
+priv fn fake_hear(mut line: FakeLine, data: [u8]) {
+    std.sync.Shared.with_mutex(line.shared) { mut s =>
+        s.broker.receive(line.id, data)
+        wake_lines(s)
+    }
+}
+
+/// Hands the client what the server has said, piece by piece like a socket.
+priv fn fake_say(mut line: FakeLine, mut out: std.bytes.Bytes, most: u64) -> Moved {
+    std.sync.Shared.with_mutex(line.shared) { mut s =>
+        match s.broker.take_output(line.id, most, mut out) {
+            .None => .Ended,
+            .Some(0) => .Blocked,
+            .Some(n) => {
+                // There may be more, and no socket tells.
+                wake_lines(s)
+                .Bytes(n)
+            },
+        }
+    }
+}
+
+priv fn fake_hang_up(move line: FakeLine) {
+    let FakeLine { shared, id } = move line
+    let gone: Vec<(u64, std.sys.Waker)> = Vec.new_linear()
+    std.sync.Shared.with_mutex(shared) { mut s =>
+        s.broker.forget_line(id)
+        wake_lines(s)
+        let at = s.wakers.find_index { w => w.0 == id }
+        if at is .Some(i) {
+            match (try s.wakers.remove(i)) {
+                .Ok(entry) => gone.push_linear(move entry),
+                .Err(_) => (),
+            }
+        }
+    }
+    std.Vec.drain_with(move gone) { move entry =>
+        let (_, waker) = move entry
+        waker.release()
+    }
+    release_fake(move shared)
+}

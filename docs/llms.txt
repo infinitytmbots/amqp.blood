@@ -1,0 +1,30 @@
+# amqp: RabbitMQ client for Blood
+
+> amqp is a RabbitMQ client for the Blood programming language, with publisher confirms, consumers, recovery and a fake broker for tests.
+
+Everything in one file: https://infinitytmbots.github.io/amqp.blood/llms-full.txt
+
+## Guides
+
+- [Get started](https://infinitytmbots.github.io/amqp.blood/): Install the RabbitMQ client for the Blood programming language, connect to a server, and send and receive your first message.
+- [Connect](https://infinitytmbots.github.io/amqp.blood/connect.html): Connect Blood to RabbitMQ: addresses, TLS, heartbeats, channels, time limits and every supported option.
+- [Queues and exchanges](https://infinitytmbots.github.io/amqp.blood/queues-and-exchanges.html): Declare, bind and delete RabbitMQ queues and exchanges in Blood, with dead-letter exchanges, message TTL and quorum queues.
+- [Publish](https://infinitytmbots.github.io/amqp.blood/publish.html): Publish RabbitMQ messages from Blood with properties and headers, wait for publisher confirms, and handle returned messages.
+- [Consume](https://infinitytmbots.github.io/amqp.blood/consume.html): Consume RabbitMQ messages in Blood: acknowledge, reject and requeue, set prefetch limits, and serve many queues from one channel.
+- [Reconnect](https://infinitytmbots.github.io/amqp.blood/reconnect.html): Reconnect a Blood app to RabbitMQ after a failure: with_recovery connects again with growing waits and runs your setup again.
+- [Errors](https://infinitytmbots.github.io/amqp.blood/errors.html): Tell a closed RabbitMQ channel from a lost connection in Blood, and find out what to do after each amqp error.
+- [Testing](https://infinitytmbots.github.io/amqp.blood/testing.html): Test Blood code that uses RabbitMQ without a server: amqp.Fake is a small broker in memory that routes, redelivers and breaks on demand.
+- [Security and limits](https://infinitytmbots.github.io/amqp.blood/security-and-limits.html): What to know before you deploy the amqp package for Blood: plain-text connections, TLS, untrusted messages, and what it doesn't support.
+
+## Reference
+
+- [Reference](https://infinitytmbots.github.io/amqp.blood/reference/): Every public function and type of amqp for the Blood programming language.
+- [Channel](https://infinitytmbots.github.io/amqp.blood/reference/channel.html): amqp.Channel in Blood: a channel of a Connection: the place to declare, publish and consume.
+- [Connection](https://infinitytmbots.github.io/amqp.blood/reference/connection.html): amqp.Connection in Blood: a connection to a RabbitMQ server.
+- [Consumer](https://infinitytmbots.github.io/amqp.blood/reference/consumer.html): amqp.Consumer in Blood: receives the messages of one queue.
+- [Error](https://infinitytmbots.github.io/amqp.blood/reference/error.html): amqp.Error in Blood: every failure in this package.
+- [Fake](https://infinitytmbots.github.io/amqp.blood/reference/fake.html): amqp.Fake in Blood: a small message broker in memory.
+- [Table](https://infinitytmbots.github.io/amqp.blood/reference/table.html): amqp.Table in Blood: an ordered list of named values: message headers, or the arguments of a queue.
+- [Value](https://infinitytmbots.github.io/amqp.blood/reference/value.html): amqp.Value in Blood: one value in a Table, such as a message header.
+- [Other types](https://infinitytmbots.github.io/amqp.blood/reference/other-types.html): Reference for amqp in Blood: Config.from_url, Config.validate, Config.
+- [Package](https://infinitytmbots.github.io/amqp.blood/reference/package.html): Reference for amqp in Blood: Io, DeliveryMode, Properties, Delivery, Return, Recovery.

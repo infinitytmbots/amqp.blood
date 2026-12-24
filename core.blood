@@ -1,0 +1,458 @@
+/// The live connection behind a [[Connection]] and its [[Channel]]s.
+///
+/// Blood has no threads of its own, so whoever waits for the server does the work: the first task
+/// that has to wait reads and writes for all of them, and hands over to the next one when it has what
+/// it needs. The others sleep until something for them has arrived.
+namespace amqp
+
+priv const MS: u64 = 1_000_000
+priv const SECOND: u64 = 1_000_000_000
+
+priv const READ_SIZE: u64 = 65_536
+/// Reads in a row before the tasks that wait get their messages.
+priv const READS: u64 = 16
+/// Buffers bigger than this are given back after use.
+priv const KEEP_BUFFER: u64 = 1_048_576
+/// Once messages of about this size wait for their consumers, the connection stops reading until they
+/// catch up, unless somebody needs an answer.
+priv const MAX_HELD: u64 = 67_108_864
+
+/// What a connection and its channels share.
+priv struct Core {
+    priv state: std.sync.Mutex<State>,
+    /// Wakes the task that serves the connection.
+    priv waker: std.sys.Waker,
+    /// For each call. 0 means none.
+    priv timeout_ms: u64,
+}
+
+priv struct State {
+    priv session: internal.session.Session,
+    priv wire: Wire,
+    /// `.None` while a task serves the connection.
+    priv pump: Option<Pump>,
+    priv address: Address,
+    /// Bytes that don't make a whole frame yet.
+    priv rx: std.bytes.Bytes,
+    /// How much of the session's `out` the wire has taken.
+    priv out_at: u64,
+    /// How many bytes were taken in all.
+    priv sent: u64,
+    priv waiting: Vec<Waiter>,
+    priv last_waiter: u64,
+    /// 0 if there are no heartbeats.
+    priv heartbeat_ns: u64,
+    priv sent_at: u64,
+    priv heard_at: u64,
+    /// How long nothing was sent, if that was ever longer than the heartbeat.
+    priv lapse: u64,
+    /// Set while nothing is read because too many messages wait.
+    priv full: bool,
+}
+
+priv struct Flag { priv shared: std.sync.Shared<std.sync.WaitFlag> }
+
+/// A task that sleeps until its wish comes true.
+priv struct Waiter { priv id: u64, priv want: Want, priv flag: Flag }
+
+/// What a task waits for.
+@derive(Copy, Eq)
+priv enum Want {
+    /// Only for the end of the connection.
+    End,
+    /// The channel's turn to make a call.
+    Turn { id: u64, serial: u64 },
+    /// The answer to the call.
+    Answer { id: u64, serial: u64 },
+    /// The end of closing the channel.
+    Shut { id: u64 },
+    /// A message for one consumer, or its end.
+    Delivery { id: u64, serial: u64, generation: u64 },
+    /// A message for any consumer of the channel.
+    AnyDelivery { id: u64, serial: u64 },
+    /// All bytes up to here have left.
+    Sent(u64),
+    /// The server takes messages again.
+    Room { id: u64, serial: u64 },
+    /// The server has answered for a message, or for all up to it.
+    Confirm { id: u64, serial: u64, tag: u64, all: bool },
+    /// Something happened to the connection.
+    Event,
+}
+
+priv fn new_flag() -> Flag { Flag { shared: std.sync.Shared.new(std.sync.WaitFlag.new()) } }
+
+priv fn Flag.share(f: Flag) -> Flag { Flag { shared: f.shared.share() } }
+
+priv fn release_flag(move f: Flag) {
+    let Flag { shared } = move f
+    std.sync.Shared.release_with(move shared) { move flag => flag.close() }
+}
+
+/// Wakes the tasks behind these flags.
+priv fn wake_all(move flags: Vec<Flag>) {
+    std.Vec.drain_with(move flags) { move f =>
+        f.shared.with { flag => flag.notify_all() }
+        release_flag(move f)
+    }
+}
+
+/// True if a task with this wish has something to do. That includes finding out that the channel or
+/// the connection is gone.
+priv fn State.is_ready(s: State, want: Want) -> bool {
+    if s.session.ended is .Some(_) { return true }
+    match want {
+        .End => false,
+        .Event => !s.session.events.is_empty(),
+        .Sent(total) => s.sent >= total && !wire_has_backlog(s.wire),
+        .Shut { id } => !(s.session.channels[id].phase is .Closing),
+        .Turn { id, serial } => s.is_gone(id, serial) || s.session.channels[id].call is .Idle,
+        .Answer { id, serial } => s.is_gone(id, serial) || !(s.session.channels[id].call is .Asked { .. }),
+        .Room { id, serial } => s.is_gone(id, serial) || s.session.refuses(id) is .None,
+        .Confirm { id, serial, tag, all } => s.is_gone(id, serial) || (if all { s.session.is_confirmed_up_to(id, tag) } else { s.session.is_confirmed(id, tag) }),
+        .Delivery { id, serial, generation } => {
+            if s.is_gone(id, serial) { return true }
+            let .Some(i) = s.session.find_consumer(id, generation) else { return true }
+            !s.session.channels[id].consumers[i].waiting.is_empty() || !(s.session.channels[id].consumers[i].end is .None)
+        },
+        .AnyDelivery { id, serial } => {
+            if s.is_gone(id, serial) { return true }
+            for i in 0..s.session.channels[id].consumers.len() {
+                if !s.session.channels[id].consumers[i].waiting.is_empty() || s.session.channels[id].consumers[i].end is .ByServer { return true }
+            }
+            false
+        },
+    }
+}
+
+priv fn State.is_gone(s: State, id: u64, serial: u64) -> bool { s.session.channels[id].serial != serial || s.session.channels[id].closed is .Some(_) }
+
+/// True if somebody needs what the server says next, even if many messages wait already.
+priv fn State.must_read(s: State, leader: Want) -> bool {
+    if s.session.held < MAX_HELD { return true }
+    if !(leader is .End | .Event) { return true }
+    for w in s.waiting { if !(w.want is .End | .Event) { return true } }
+    false
+}
+
+// ---- Moving bytes ----
+
+/// Hands what is queued to the wire, as far as it takes it.
+priv fn State.flush(mut s: State) needs { std.sys.Net, std.sys.Clock } fails { Error } {
+    let moved = false
+    loop {
+        let left = s.session.out.len() - s.out_at
+        if left == 0 && !wire_has_backlog(s.wire) { break }
+        match wire_push(mut s.wire, s.address, s.session.out.view_range(s.out_at, s.session.out.len()))? {
+            .Bytes(n) => {
+                s.out_at += n
+                s.sent += n
+                moved = true
+            },
+            .Blocked => break,
+            .Ended => fail network(s.address, "the server closed the connection"),
+        }
+    }
+    if moved {
+        let now = std.sys.Clock.now()
+        if s.heartbeat_ns > 0 && now.saturating_sub(s.sent_at) > s.heartbeat_ns { s.lapse = now - s.sent_at }
+        s.sent_at = now
+    }
+    if s.out_at == s.session.out.len() {
+        if s.session.out.cap() > KEEP_BUFFER { s.session.out = std.bytes.Bytes.new() } else { s.session.out.clear() }
+        s.out_at = 0
+    } else if s.out_at > KEEP_BUFFER && s.out_at > s.session.out.len() / 2 {
+        s.session.out.consume(s.out_at)
+        s.out_at = 0
+    }
+}
+
+/// Where the queue ends, counted like `sent`.
+priv fn bytes_queued(s: State) -> u64 { s.sent + s.session.out.len() - s.out_at }
+
+/// Reads and handles what has arrived. False once the server has closed the connection.
+priv fn State.read(mut s: State) -> bool needs { std.sys.Net, std.sys.Clock } fails { Error } {
+    for _ in 0..READS {
+        s.handle()?
+        if s.session.ended is .Some(_) { return true }
+        match wire_pull(mut s.wire, s.address, mut s.rx, READ_SIZE)? {
+            .Bytes(_) => s.heard_at = std.sys.Clock.now(),
+            .Blocked => return true,
+            .Ended => return false,
+        }
+    }
+    s.handle()?
+    true
+}
+
+priv fn State.handle(mut s: State) fails { Error } {
+    if s.rx.is_empty() { return }
+    let used = s.session.receive(s.rx)?
+    s.rx.consume(used)
+    if s.rx.is_empty() && s.rx.cap() > KEEP_BUFFER { s.rx = std.bytes.Bytes.new() }
+}
+
+/// Reads, writes, and keeps the heartbeat going. Ends the connection if anything is wrong with it.
+priv fn State.step(mut s: State, reading: bool) needs { std.sys.Net, std.sys.Clock } {
+    if s.wire is .Hung { return }
+    let went: Result<(), Error> = try {
+        s.step_or_fail(reading)?
+        .Ok(())
+    } catch { e => .Err(e) }
+    if went is .Err(e) { s.give_up(e) } else if s.session.ended is .Some(_) { hang_up(mut s) }
+}
+
+priv fn State.step_or_fail(mut s: State, reading: bool) needs { std.sys.Net, std.sys.Clock } fails { Error } {
+    if reading {
+        let open = s.read()?
+        if !open && s.session.ended is .None { fail network(s.address, "the server closed the connection") }
+    }
+    let now = std.sys.Clock.now()
+    if reading == s.full {
+        s.full = !reading
+        s.heard_at = now
+    }
+    if s.heartbeat_ns > 0 {
+        if s.full { s.heard_at = now }
+        if now.saturating_sub(s.heard_at) >= 2 * s.heartbeat_ns { fail network(s.address, "the server has been silent for ${2 * s.heartbeat_ns / SECOND} seconds") }
+        if s.session.out.is_empty() && now.saturating_sub(s.sent_at) >= s.heartbeat_ns / 2 { internal.wire.write_heartbeat(mut s.session.out) }
+    }
+    s.flush()?
+}
+
+/// Ends the connection because of `e`, unless the server has already given a better reason.
+priv fn State.give_up(mut s: State, e: Error) needs { std.sys.Net, std.sys.Clock } {
+    match e {
+        .Protocol(why) => {
+            // Tell the server what it did wrong. It may not listen any more.
+            let reason = CloseReason { code: 501, text: why[0..why.floor_char_boundary(std.num.min(why.len(), 200))].clone() }
+            internal.wire.write_method(mut s.session.out, 0, .Close(reason), s.session.limits.frame_max) ?? ()
+            s.flush() ?? ()
+        },
+        _ => {
+            // Writing failed, but the server may have said why before it hung up.
+            let _ = s.read() ?? false
+        },
+    }
+    // The write that failed may have been the first one in a long time.
+    let silent = std.sys.Clock.now().saturating_sub(s.sent_at)
+    if s.heartbeat_ns > 0 && silent > s.heartbeat_ns { s.lapse = silent }
+    s.session.end(match e {
+        .Network { reason, .. } if s.lapse > 0 => network(s.address, "$reason, and nothing was sent for ${s.lapse / SECOND} seconds, which is longer than the heartbeat: see Connection.run"),
+        _ => e.clone(),
+    })
+    hang_up(mut s)
+}
+
+/// Sends what is queued. A failure ends the connection.
+priv fn flush_or_give_up(mut s: State) needs { std.sys.Net, std.sys.Clock } {
+    if s.wire is .Hung { return }
+    let went = try s.flush()
+    if went is .Err(e) { s.give_up(e) }
+}
+
+/// Ends the connection on this side.
+priv fn hang_up(mut s: State) needs { std.sys.Net } {
+    s.session.end(.Closed("the connection is closed"))
+    s.rx = std.bytes.Bytes.new()
+    s.out_at = 0
+    close_wire(std.mem.replace(mut s.wire, .Hung))
+}
+
+// ---- Waiting ----
+
+/// Takes out the tasks whose wish has come true. If nobody serves the connection, one more is taken
+/// to do that.
+priv fn State.take_woken(mut s: State, mut into: Vec<Flag>) {
+    let i: u64 = 0
+    while i < s.waiting.len() {
+        if s.is_ready(s.waiting[i].want) { s.move_waiter(i, mut into) } else { i += 1 }
+    }
+    if s.pump.is_some() { s.move_waiter(0, mut into) }
+}
+
+priv fn State.move_waiter(mut s: State, i: u64, mut into: Vec<Flag>) {
+    match (try s.waiting.remove(i)) {
+        .Ok(w) => {
+            let Waiter { flag, .. } = move w
+            into.push_linear(move flag)
+        },
+        .Err(_) => (),
+    }
+}
+
+/// Whom to wake after a task has changed something.
+priv struct News {
+    priv woken: Vec<Flag>,
+    /// The task that serves the connection has to look again.
+    priv nudge: bool,
+}
+
+/// Call this at the end of every change to the state, and [[core_tell]] once it is unlocked.
+priv fn news(mut s: State) -> News {
+    let woken: Vec<Flag> = Vec.new_linear()
+    s.take_woken(mut woken)
+    let nudge = s.pump.is_none() && ((s.full && s.must_read(.End)) || s.session.ended is .Some(_) || !s.session.out.is_empty() || wire_has_backlog(s.wire))
+    News { woken, nudge }
+}
+
+priv fn core_tell(c: Core, move n: News) {
+    let News { woken, nudge } = move n
+    wake_all(move woken)
+    if nudge { c.waker.wake() }
+}
+
+priv enum Role {
+    /// It is there already.
+    Ready,
+    /// Nobody serves the connection, so this task does.
+    Serve(Pump),
+    /// Another task serves it.
+    Sleep { id: u64, flag: Flag },
+}
+
+priv fn State.join(mut s: State, want: Want) -> Role {
+    if s.is_ready(want) { return .Ready }
+    match std.mem.take(mut s.pump) {
+        .Some(pump) => .Serve(pump),
+        .None => {
+            let flag = new_flag()
+            s.last_waiter += 1
+            s.waiting.push_linear(Waiter { id: s.last_waiter, want, flag: flag.share() })
+            .Sleep { id: s.last_waiter, flag }
+        },
+    }
+}
+
+/// Takes a task out that stops waiting. Waking it once more does no harm.
+priv fn State.leave(mut s: State, id: u64) -> News {
+    let gone: Vec<Flag> = Vec.new_linear()
+    for i in 0..s.waiting.len() {
+        if s.waiting[i].id == id {
+            s.move_waiter(i, mut gone)
+            break
+        }
+    }
+    s.take_woken(mut gone)
+    News { woken: gone, nudge: false }
+}
+
+/// Waits until `want` is there, the connection ends, or time is up, which returns false.
+priv fn core_wait(c: Core, want: Want, deadline: u64) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    loop {
+        // This task may have been woken to serve the connection, and not need it any more. So it
+        // also passes that on.
+        let (role, after) = c.state.with { mut s =>
+            let role = s.join(want)
+            (role, news(mut s))
+        }
+        core_tell(c, move after)
+        match move role {
+            .Ready => return true,
+            .Serve(pump) => return c.serve(move pump, want, deadline)?,
+            .Sleep { id, flag } => {
+                let now = std.sys.Clock.now()
+                let left: Option<u64> = if deadline == NO_DEADLINE { .None } else { .Some(deadline.saturating_sub(now)) }
+                let woken = flag.shared.with { f => f.wait_cancel(left) }
+                release_flag(move flag)
+                if !woken {
+                    core_tell(c, move c.state.with({ mut s => s.leave(id) }))
+                    if std.tasks.scope_cancelled() { fail .Cancelled }
+                    if std.sys.Clock.now() >= deadline { return false }
+                }
+            },
+        }
+    }
+}
+
+/// What the task that serves the connection has to do next.
+@derive(Copy)
+priv enum Next {
+    Done(bool),
+    Wait(u64),
+}
+
+/// Serves the connection until `want` is there.
+priv fn Core.serve(c: Core, move pump: Pump, want: Want, deadline: u64) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    let cancelled = false
+    let done = loop {
+        let (next, woken) = c.state.with { mut s =>
+            let reading = s.must_read(want)
+            s.step(reading)
+            let next = s.plan(mut pump, want, deadline, reading)
+            let woken: Vec<Flag> = Vec.new_linear()
+            s.take_woken(mut woken)
+            (next, woken)
+        }
+        wake_all(move woken)
+        match next {
+            .Done(ready) => break ready,
+            .Wait(ns) => {
+                if std.tasks.scope_cancelled() {
+                    cancelled = true
+                    break false
+                }
+                // A failed wait shows up as a failed read or write.
+                let _ = std.sys.Poll.wait(mut pump.poll, mut pump.events, if ns == NO_DEADLINE { .None } else { .Some(ns) }) ?? 0
+            },
+        }
+    }
+    let (left, woken) = c.state.with { mut s => s.resign(move pump) }
+    if left is .Some(p) { close_pump(move p) }
+    wake_all(move woken)
+    if cancelled { fail .Cancelled }
+    done
+}
+
+/// Decides how long to wait, and for what.
+priv fn State.plan(mut s: State, mut pump: Pump, want: Want, deadline: u64, reading: bool) -> Next needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    if s.is_ready(want) { return .Done(true) }
+    let now = std.sys.Clock.now()
+    if now >= deadline { return .Done(false) }
+    let interest = std.sys.Interest.empty()
+    if reading { interest = interest.with(.Readable) }
+    if !s.session.out.is_empty() || wire_has_backlog(s.wire) { interest = interest.with(.Writable) }
+    if (try wire_arm(s.wire, mut pump, s.address, interest)) is .Err(e) {
+        s.give_up(e)
+        return .Done(true)
+    }
+    let until = deadline
+    if s.heartbeat_ns > 0 {
+        until = std.num.min(until, s.sent_at + s.heartbeat_ns / 2)
+        if !s.full { until = std.num.min(until, s.heard_at + 2 * s.heartbeat_ns) }
+        // While the server takes nothing, a heartbeat can't leave either.
+        if !s.session.out.is_empty() { until = std.num.min(deadline, s.heard_at + 2 * s.heartbeat_ns) }
+    }
+    .Wait(if until == NO_DEADLINE { NO_DEADLINE } else { until.saturating_sub(now) })
+}
+
+/// Hands the pump back, for the next task that waits. After the end of the connection nobody needs it.
+priv fn State.resign(mut s: State, move pump: Pump) -> (Option<Pump>, Vec<Flag>) {
+    let woken: Vec<Flag> = Vec.new_linear()
+    if s.session.ended is .Some(_) {
+        s.take_woken(mut woken)
+        return (.Some(pump), woken)
+    }
+    s.pump = .Some(pump)
+    s.take_woken(mut woken)
+    (.None, woken)
+}
+
+priv fn core_deadline(c: Core) -> u64 needs { std.sys.Clock } { if c.timeout_ms == 0 { NO_DEADLINE } else { deadline_after(c.timeout_ms) } }
+
+priv fn release_core(move shared: std.sync.Shared<Core>) needs { std.sys.Net, std.sys.Poll } {
+    std.sync.Shared.release_with(move shared) { move core =>
+        let Core { state, waker, .. } = move core
+        let State { wire, pump, waiting, .. } = std.sync.Mutex.into_inner(move state)
+        close_wire(move wire)
+        match move pump {
+            .Some(p) => close_pump(move p),
+            .None => (),
+        }
+        std.Vec.drain_with(move waiting) { move w =>
+            let Waiter { flag, .. } = move w
+            release_flag(move flag)
+        }
+        waker.release()
+    }
+}

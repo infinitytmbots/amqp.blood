@@ -1,0 +1,139 @@
+/// Every example in README.md, on a fake server.
+namespace amqp.readme
+
+fn resize(image: [u8]) -> bool { !image.is_empty() }
+
+fn resize_images(channel: amqp.Channel) needs { amqp.Io } fails { amqp.Error } {
+    channel.queue_declare("images")?
+    // At most ten images at a time wait here.
+    channel.qos(10)?
+    let consumer = channel.consume("images")?
+    while consumer.next()? is .Some(message) {
+        if resize(message.body) { channel.ack(message)? } else { channel.reject(message, false)? }
+    }
+}
+
+fn place_order(channel: amqp.Channel, order: str) needs { amqp.Io } fails { amqp.Error } {
+    channel.confirm_select()?
+    channel.publish("shop", "order.placed", order, amqp.Properties { delivery_mode: .Some(.Persistent) })?
+    channel.wait_for_confirms()?
+}
+
+fn set_up(channel: amqp.Channel) needs { amqp.Io } fails { amqp.Error } {
+    channel.exchange_declare("shop", "topic")?
+    channel.exchange_declare("shop.failed", "fanout")?
+    let arguments = amqp.Table.new().with("x-queue-type", "quorum").with("x-dead-letter-exchange", "shop.failed")
+    channel.queue_declare("orders", amqp.QueueDeclareOptions { arguments })?
+    channel.queue_bind("orders", "shop", "order.*")?
+}
+
+fn ask(channel: amqp.Channel, question: str) -> str needs { amqp.Io } fails { amqp.Error } {
+    let inbox = channel.queue_declare("", amqp.QueueDeclareOptions { exclusive: true, durable: false })?.name
+    let replies = channel.consume(inbox, amqp.ConsumeOptions { no_ack: true })?
+    channel.publish("", "questions", question, amqp.Properties { reply_to: .Some(inbox), correlation_id: .Some("1") })?
+    while replies.next()? is .Some(reply) {
+        if reply.properties.correlation_id == .Some("1") { return std.text.from_utf8_lossy(reply.body) }
+    }
+    ""
+}
+
+fn answer_one(channel: amqp.Channel) needs { amqp.Io } fails { amqp.Error } {
+    let consumer = channel.consume("questions")?
+    let .Some(question) = consumer.next()? else { return }
+    let properties = amqp.Properties { correlation_id: question.properties.correlation_id.clone() }
+    channel.publish("", question.properties.reply_to ?? "", "42", properties)?
+    channel.ack(question)?
+}
+
+fn work(connection: amqp.Connection) needs { amqp.Io } fails { amqp.Error } {
+    let channel = connection.create_channel()?
+    defer channel.close()
+    set_up(channel)?
+    resize_images(channel)?
+}
+
+fn work_for_ever(config: amqp.Config) needs { amqp.Io, std.sys.Stdio } fails { amqp.Error } {
+    amqp.with_recovery(config, amqp.Recovery {}, { why, delay_ms =>
+        std.sys.Stdio.eprintln("$why. Trying again in $delay_ms ms.")
+    }) { connection => try work(connection) }?
+}
+
+fn work_slowly(connection: amqp.Connection) needs { amqp.Io, std.tasks.Tasks } fails { amqp.Error } {
+    race {
+        connection.run()?,
+        work(connection)?,
+    }
+}
+
+fn has_queue(connection: amqp.Connection, name: str) -> bool needs { amqp.Io } fails { amqp.Error } {
+    let channel = connection.create_channel()?
+    defer channel.close()
+    match (try channel.queue_declare_passive(name)) {
+        .Ok(_) => true,
+        .Err(.ChannelClosed(why)) if why.code == 404 => false,
+        .Err(e) => fail e.clone(),
+    }
+}
+
+test "an order reaches its queue" {
+    provide { std.sys.Host } {
+        let fake = amqp.Fake.new()
+        defer fake.close()
+        let connection = fake.connect()?
+        defer connection.close()
+        let channel = connection.create_channel()?
+        defer channel.close()
+        set_up(channel)?
+        place_order(channel, "three apples")?
+        assert fake.ready("orders") == .Some(1)
+        // Anything can go wrong on a real network.
+        fake.disconnect()
+        assert (try place_order(channel, "a pear")) is .Err(e) && e.is_connection_lost()
+    }
+}
+
+fn play_images(connection: amqp.Connection) needs { amqp.Io, std.tasks.Tasks } fails { amqp.Error } {
+    let channel = connection.create_channel()?
+    defer channel.close()
+    set_up(channel)?
+    channel.queue_declare("images")?
+    channel.confirm_select()?
+    channel.publish("", "images", "a picture")?
+    channel.publish("", "images", "")?
+    race { work_slowly(connection)?, wait_until_empty(channel, "images")? }
+}
+
+fn wait_until_empty(channel: amqp.Channel, queue: str) needs { amqp.Io } fails { amqp.Error } {
+    channel.wait_for_confirms()?
+    while channel.queue_declare_passive(queue)?.message_count > 0 { std.sys.Clock.sleep(std.time.millis(5)) }
+}
+
+test "the images are handled" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let fake = amqp.Fake.new()
+        defer fake.close()
+        let connection = fake.connect()?
+        defer connection.close()
+        play_images(connection)?
+        assert fake.ready("images") == .Some(0) && has_queue(connection, "images")? && !has_queue(connection, "videos")?
+    }
+}
+
+fn converse(connection: amqp.Connection) -> str needs { amqp.Io, std.tasks.Tasks } fails { amqp.Error } {
+    let (asking, answering) = (connection.create_channel()?, connection.create_channel()?)
+    defer asking.close()
+    defer answering.close()
+    asking.queue_declare("questions")?
+    let (said, _) = all { ask(asking, "6 * 7")?, answer_one(answering)? }
+    said
+}
+
+test "a question gets its answer" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let fake = amqp.Fake.new()
+        defer fake.close()
+        let connection = fake.connect()?
+        defer connection.close()
+        assert converse(connection)? == "42"
+    }
+}

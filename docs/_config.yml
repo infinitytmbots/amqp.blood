@@ -1,0 +1,22 @@
+title: "amqp: RabbitMQ client for Blood"
+description: "amqp is a RabbitMQ client for the Blood programming language, with publisher confirms, consumers, recovery and a fake broker for tests."
+remote_theme: just-the-docs/just-the-docs@v0.12.0
+plugins: [jekyll-remote-theme, jekyll-seo-tag, jekyll-sitemap]
+url: https://infinitytmbots.github.io
+baseurl: /amqp.blood
+color_scheme: blood
+defaults:
+  - scope: { path: "" }
+    values: { layout: default, image: { path: /assets/preview.png, width: 1200, height: 630, alt: "amqp: RabbitMQ client for Blood" } }
+heading_anchors: true
+aux_links:
+  GitHub: https://github.com/infinitytmbots/amqp.blood
+callouts:
+  warning: { title: Warning, color: red }
+  note: { title: Note, color: grey-dk }
+webmaster_verifications:
+  google: VfrnesQL1JadliwrBFl6S8ZgyPVktYTCD3TSjGJ-7ak
+author: Joshua Varghese
+twitter:
+  username: joshuav003
+  card: summary_large_image

@@ -1,0 +1,346 @@
+/// What only a real server can show. Like `scenario_tests.blood`, these need `AMQP_TEST_URL`, and do
+/// nothing without it.
+namespace amqp.tests
+
+test "live: closing twice, late calls and foreign messages are harmless" {
+    provide { std.sys.Host } {
+        let .Some(connection) = move live()? else { return }
+        errdefer connection.close()
+        let a = connection.create_channel()?
+        defer a.close()
+        let b = connection.create_channel()?
+        defer b.close()
+        let q = temporary(a)?
+        a.confirm_select()?
+        let _ = a.publish("", q, "x")?
+        a.wait_for_confirms()?
+        let .Some(m) = a.get(q)? else { fail amqp.Error.Protocol("nothing there") }
+        assert (try b.ack(m)) is .Err(.Argument(_))
+        connection.close()
+        assert (try a.ack(m)) is .Err(.Closed(_)) && (try a.queue_declare("")) is .Err(.Closed(_))
+        assert (try b.get(q)) is .Err(e) && !e.is_connection_lost()
+    }
+}
+
+test "live: the server can refuse messages" {
+    provide { std.sys.Host } {
+        let .Some(connection) = move live()? else { return }
+        defer connection.close()
+        let ch = connection.create_channel()?
+        defer ch.close()
+        let q = temporary(ch, amqp.Table.new().with("x-max-length", 1i32).with("x-overflow", "reject-publish"))?
+        ch.confirm_select()?
+        for _ in 0..4 { let _ = ch.publish("", q, "x")? }
+        let refused = try ch.wait_for_confirms()
+        assert refused is .Err(.Nacked(tags)) && !tags.is_empty() && !tags.contains(1)
+        // They are reported once, and the channel goes on.
+        ch.wait_for_confirms()?
+        assert ch.queue_purge(q)? >= 1
+    }
+}
+
+test "live: transactions" {
+    provide { std.sys.Host } {
+        let .Some(connection) = move live()? else { return }
+        defer connection.close()
+        let ch = connection.create_channel()?
+        defer ch.close()
+        let q = temporary(ch)?
+        ch.tx_select()?
+        let _ = ch.publish("", q, "dropped")?
+        ch.tx_rollback()?
+        let _ = ch.publish("", q, "kept")?
+        ch.tx_commit()?
+        assert ch.get(q, true)? is .Some(d) && text_of(d) == "kept"
+        assert ch.get(q, true)? == .None
+    }
+}
+
+priv fn login_error(config: amqp.Config) -> Option<amqp.Error> needs { amqp.Io } {
+    match move (try amqp.Connection.connect_with(config)) {
+        .Ok(connection) => {
+            connection.close()
+            .None
+        },
+        .Err(e) => .Some(e),
+    }
+}
+
+fn refuse_logins(url: str) needs { amqp.Io, std.test.Asserts } fails { amqp.Error } {
+    let c = amqp.Config.from_url(url)?
+    let wrong = login_error(amqp.Config { password: "wrong-SECRET", ..c.clone() })
+    assert wrong is .Some(.Auth(why)) && !why.contains("SECRET")
+    let nowhere = login_error(amqp.Config { vhost: "blood_amqp_nowhere", ..c.clone() })
+    assert nowhere is .Some(.ConnectionClosed(why)) && why.code == 530
+}
+
+test "live: wrong logins and virtual hosts are told apart" {
+    provide { std.sys.Host } {
+        // Nothing listens there, with or without a server.
+        assert login_error(amqp.Config { host: "127.0.0.1", port: 1 }) is .Some(.Network { .. })
+        if std.sys.Env.var("AMQP_TEST_URL") is .Some(url) { refuse_logins(url)? }
+    }
+}
+
+fn echo(ch: amqp.Channel, inbox: str) needs { amqp.Io } fails { amqp.Error } {
+    let consumer = ch.consume(inbox)?
+    while consumer.next()? is .Some(m) {
+        let p = amqp.Properties { correlation_id: m.properties.correlation_id.clone() }
+        let _ = ch.publish("", m.properties.reply_to ?? "", "re: ${text_of(m)}", p)?
+        ch.ack(m)?
+    }
+}
+
+fn ask_many(connection: amqp.Connection, inbox: str, n: u64) needs { amqp.Io } fails { amqp.Error } {
+    let ch = connection.create_channel()?
+    defer ch.close()
+    let back = temporary(ch)?
+    let replies = ch.consume(back, amqp.ConsumeOptions { no_ack: true })?
+    for i in 0..100u64 {
+        let _ = ch.publish("", inbox, "$n $i", amqp.Properties { reply_to: .Some(back.clone()), correlation_id: .Some("$n-$i") })?
+        let .Some(r) = replies.next()? else { fail amqp.Error.Protocol("no reply") }
+        if text_of(r) != "re: $n $i" || r.properties.correlation_id != .Some("$n-$i") { fail .Protocol("the wrong reply") }
+    }
+}
+
+fn ask_in_parallel(connection: amqp.Connection, inbox: str) needs { amqp.Io, std.tasks.Tasks } fails { amqp.Error } {
+    let _ = all { ask_many(connection, inbox, 1)?, ask_many(connection, inbox, 2)?, ask_many(connection, inbox, 3)?, ask_many(connection, inbox, 4)? }
+}
+
+test "live: many tasks share one connection" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let .Some(connection) = move live()? else { return }
+        defer connection.close()
+        let server = connection.create_channel()?
+        defer server.close()
+        let inbox = temporary(server)?
+        race { echo(server, inbox)?, ask_in_parallel(connection, inbox)? }
+        assert connection.is_open()
+    }
+}
+
+/// Runs one of the steps that `.github/scripts/integration.sh` prepares.
+priv fn is_step(name: str) -> bool needs { std.sys.Env } { std.sys.Env.var("AMQP_TEST_STEP") == .Some(name.clone()) }
+
+test "live: a memory alarm blocks publishing, and is announced" {
+    provide { std.sys.Host } {
+        if !is_step("alarm") { return }
+        let config = amqp.Config.from_url(std.sys.Env.var("AMQP_TEST_URL") ?? "")?
+        let connection = amqp.Connection.connect_with(amqp.Config { timeout_ms: 1500, ..config })?
+        defer connection.close()
+        let ch = connection.create_channel()?
+        defer ch.close()
+        // RabbitMQ tells a connection when it first tries to publish. The script ends the alarm later.
+        let _ = ch.publish("", "blood_amqp_nowhere", "x")?
+        assert connection.next_event(5000)? is .Some(.Blocked { reason }) && reason.contains("memory")
+        assert connection.blocked() is .Some(_)
+        assert (try ch.publish("", "blood_amqp_nowhere", "y")) is .Err(.Blocked { .. })
+        assert connection.next_event(30_000)? == .Some(.Unblocked)
+        ch.confirm_select()?
+        let _ = ch.publish("", "blood_amqp_nowhere", "z")?
+        ch.wait_for_confirms()?
+    }
+}
+
+/// Says why a connection couldn't be opened.
+priv fn tls_reason(config: amqp.Config) -> str needs { amqp.Io } {
+    match login_error(config) {
+        .Some(.Tls { reason, .. }) => reason.clone(),
+        .Some(e) => "another error: $e",
+        .None => "it connected",
+    }
+}
+
+test "live: TLS checks who the server is" {
+    provide { std.sys.Host } {
+        if !is_step("tls") { return }
+        let config = amqp.Config.from_url(std.sys.Env.var("AMQP_TEST_URL") ?? "")?
+        assert config.tls && config.host == "localhost"
+        let connection = amqp.Connection.connect_with(config)?
+        defer connection.close()
+        let ch = connection.create_channel()?
+        defer ch.close()
+        let q = temporary(ch)?
+        let consumer = ch.consume(q)?
+        let body: Vec<u8> = [(i % 251).to_u8() for i in 0..3_000_000u64]
+        for _ in 0..3 { let _ = ch.publish("", q, body)? }
+        for _ in 0..3 {
+            let .Some(d) = consumer.next()? else { fail amqp.Error.Protocol("no message") }
+            assert d.body == body
+            ch.ack(d)?
+        }
+        // The system doesn't know the authority, and the certificate isn't for this address.
+        assert tls_reason(amqp.Config { tls_ca_file: "", ..config.clone() }).contains("trusted authority")
+        assert tls_reason(amqp.Config { host: "127.0.0.1", ..config.clone() }).contains("another host")
+    }
+}
+
+fn count_through_restart(connection: amqp.Connection, mut next: u64, mut seen: Set<str>) needs { amqp.Io } fails { amqp.Error } {
+    let ch = connection.create_channel()?
+    defer ch.close()
+    let _ = ch.queue_declare("blood_amqp_restart")?
+    ch.confirm_select()?
+    ch.qos(10)?
+    let consumer = ch.consume("blood_amqp_restart")?
+    let persistent = amqp.Properties { delivery_mode: .Some(.Persistent) }
+    while seen.len() < 400 {
+        if next < 400 {
+            // Only counts as sent once it is confirmed. So nothing is lost, but some may come twice.
+            let _ = ch.publish("", "blood_amqp_restart", "$next", persistent)?
+            ch.wait_for_confirms()?
+            next += 1
+        }
+        while consumer.next_timeout(if next < 400 { 10 } else { 1000 })? is .Some(d) {
+            ch.ack(d)?
+            let _ = seen.insert(text_of(d))
+        }
+    }
+    let _ = ch.queue_delete("blood_amqp_restart")?
+}
+
+test "live: nothing confirmed is lost when the server is killed" {
+    provide { std.sys.Host } {
+        if !is_step("restart") { return }
+        let next: u64 = 0
+        let seen: Set<str> = Set.new()
+        let retries: u64 = 0
+        let config = amqp.Config.from_url(std.sys.Env.var("AMQP_TEST_URL") ?? "")?
+        amqp.with_recovery(config, amqp.Recovery { max_delay_ms: 1000 }, { _why, _ms => retries += 1 }) { connection => try count_through_restart(connection, mut next, mut seen) }?
+        for i in 0..400u64 { assert seen.contains("$i") }
+        // The script kills the server while this runs.
+        assert retries > 0
+        let _ = dbg(retries)
+    }
+}
+
+fn publish_some(ch: amqp.Channel, q: str, from: u64) needs { amqp.Io } fails { amqp.Error } {
+    for i in from..from + 500 {
+        let tag = ch.publish("", q, "$i")?
+        if i % 50 == 0 { ch.wait_for_confirm(tag)? }
+    }
+    ch.wait_for_confirms()?
+}
+
+fn collect(ch: amqp.Channel, consumer: amqp.Consumer) -> Vec<str> needs { amqp.Io } fails { amqp.Error } {
+    let out: Vec<str> = []
+    while consumer.next_timeout(1500)? is .Some(d) {
+        out.push(text_of(d))
+        ch.ack(d)?
+    }
+    out
+}
+
+fn stress(connection: amqp.Connection) -> Vec<str> needs { amqp.Io, std.tasks.Tasks } fails { amqp.Error } {
+    let sending = connection.create_channel()?
+    defer sending.close()
+    let receiving = connection.create_channel()?
+    defer receiving.close()
+    let q = temporary(receiving)?
+    sending.confirm_select()?
+    receiving.qos(20)?
+    let consumer = receiving.consume(q)?
+    // Tasks share a channel for sending, and even a consumer.
+    let (_, _, _, a, b, c) = all {
+        publish_some(sending, q, 0)?, publish_some(sending, q, 500)?, publish_some(sending, q, 1000)?,
+        collect(receiving, consumer)?, collect(receiving, consumer)?, collect(receiving, consumer)?,
+    }
+    a.append_move(move b)
+    a.append_move(move c)
+    a
+}
+
+test "live: tasks can share channels and consumers" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let .Some(connection) = move live()? else { return }
+        defer connection.close()
+        let got = stress(connection)?
+        let once: Set<str> = Set.new()
+        for text in got { let _ = once.insert(text.clone()) }
+        assert got.len() == 1500 && once.len() == 1500
+    }
+}
+
+test "live: a quorum queue gives up on a message after its delivery limit" {
+    provide { std.sys.Host } {
+        let .Some(connection) = move live()? else { return }
+        defer connection.close()
+        let ch = connection.create_channel()?
+        defer ch.close()
+        ch.queue_delete("blood_amqp_quorum")?
+        ch.exchange_declare("blood_amqp_given_up", "fanout")?
+        let arguments = amqp.Table.new().with("x-queue-type", "quorum").with("x-delivery-limit", 2i32).with("x-dead-letter-exchange", "blood_amqp_given_up")
+        ch.queue_declare("blood_amqp_quorum", amqp.QueueDeclareOptions { arguments })?
+        let dead = temporary(ch)?
+        ch.queue_bind(dead, "blood_amqp_given_up", "")?
+        ch.confirm_select()?
+        ch.publish("", "blood_amqp_quorum", "poison", amqp.Properties { delivery_mode: .Some(.Persistent) })?
+        ch.wait_for_confirms()?
+        ch.qos(1)?
+        let consumer = ch.consume("blood_amqp_quorum")?
+        let tries: u64 = 0
+        while consumer.next_timeout(2000)? is .Some(d) {
+            tries += 1
+            ch.reject(d)?
+        }
+        assert tries == 3
+        assert ch.get(dead)? is .Some(d) && text_of(d) == "poison"
+        ch.queue_delete("blood_amqp_quorum")?
+        ch.exchange_delete("blood_amqp_given_up")?
+    }
+}
+
+test "live: a consumer that holds a message for too long is cancelled" {
+    provide { std.sys.Host } {
+        // Only RabbitMQ 4.3 and later do this.
+        if std.sys.Env.var("AMQP_TEST_CONSUMER_TIMEOUT") is .None { return }
+        let .Some(connection) = move live()? else { return }
+        defer connection.close()
+        let ch = connection.create_channel()?
+        defer ch.close()
+        ch.queue_delete("blood_amqp_timeout")?
+        ch.queue_declare("blood_amqp_timeout", amqp.QueueDeclareOptions { arguments: amqp.Table.new().with("x-queue-type", "quorum") })?
+        ch.publish("", "blood_amqp_timeout", "slow")?
+        let consumer = ch.consume("blood_amqp_timeout", amqp.ConsumeOptions { arguments: amqp.Table.new().with("x-consumer-timeout", 1000i32) })?
+        assert consumer.next()? is .Some(_)
+        let ended = try consumer.next_timeout(60_000)
+        assert ended is .Err(e) && e == .ConsumerCancelled(consumer.tag()) && e.is_recoverable() && ch.is_open()
+        let _ = ch.queue_delete("blood_amqp_timeout")?
+    }
+}
+
+test "live: reusing a tag does not revive the cancelled consumer" {
+    provide { std.sys.Host } {
+        let .Some(conn) = move live()? else { return }
+        defer conn.close()
+        let ch = conn.create_confirm_channel()?
+        defer ch.close()
+        let first = temporary(ch)?
+        let second = temporary(ch)?
+        let opts = amqp.ConsumeOptions { consumer_tag: "worker" }
+        let old = ch.consume(first, opts)?
+        ch.cancel(old.tag())?
+        let current = ch.consume(second, opts)?
+        let _ = ch.publish("", second, "new-job")?
+        ch.wait_for_confirms()?
+        assert old.is_cancelled() && old.next_timeout(300)? == .None
+        assert current.next_timeout(1000)? is .Some(d) && d.routing_key == second
+    }
+}
+
+test "live: a refused publish stays refused even when another queue accepted it" {
+    provide { std.sys.Host } {
+        let .Some(conn) = move live()? else { return }
+        defer conn.close()
+        let ch = conn.create_confirm_channel()?
+        defer ch.close()
+        let first = temporary(ch, amqp.Table.new().with("x-max-length", 1i32).with("x-overflow", "reject-publish"))?
+        let second = temporary(ch)?
+        ch.queue_bind(first, "amq.direct", first)?
+        ch.queue_bind(second, "amq.direct", first)?
+        let _ = ch.publish("", first, "fill")?
+        ch.wait_for_confirms()?
+        let tag = ch.publish("amq.direct", first, "order")?
+        for _ in 0..2 { assert (try ch.wait_for_confirm(tag)) is .Err(.Nacked(tags)) && tags == [tag] }
+        assert ch.get(second, true)? is .Some(m) && text_of(m) == "order"
+    }
+}

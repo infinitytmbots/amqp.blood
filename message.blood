@@ -1,0 +1,83 @@
+/// Messages and what travels with them.
+namespace amqp
+
+/// Whether a message survives a restart of the server.
+@derive(Copy, Eq, Show)
+pub enum DeliveryMode {
+    /// Kept in memory where possible, and lost in a restart.
+    Transient,
+    /// Written to disk, if the queue is durable.
+    Persistent,
+}
+
+/// What travels with a message besides its body. All of it is optional.
+@derive(Eq, Show)
+pub struct Properties {
+    /// Such as `application/json`.
+    pub content_type: Option<str> = .None,
+    /// Such as `gzip`. Nothing is compressed for you.
+    pub content_encoding: Option<str> = .None,
+    pub headers: Table = Table.new(),
+    pub delivery_mode: Option<DeliveryMode> = .None,
+    /// Only counts in a queue declared with `x-max-priority`.
+    pub priority: Option<u8> = .None,
+    /// Tells which request a reply belongs to.
+    pub correlation_id: Option<str> = .None,
+    /// The queue to answer to.
+    pub reply_to: Option<str> = .None,
+    /// How long the message may wait in a queue: milliseconds, as text.
+    pub expiration: Option<str> = .None,
+    pub message_id: Option<str> = .None,
+    /// Seconds since 1970.
+    pub timestamp: Option<u64> = .None,
+    /// What kind of message this is, in your own terms.
+    pub kind: Option<str> = .None,
+    /// RabbitMQ refuses the message if this isn't the name you logged in with.
+    pub user_id: Option<str> = .None,
+    pub app_id: Option<str> = .None,
+}
+
+/// A message from a queue.
+///
+/// Names and text that aren't valid UTF-8 have the bad parts replaced with U+FFFD.
+@derive(Eq)
+pub struct Delivery {
+    /// The consumer it is for. Empty for a message from [[Channel.get]].
+    pub consumer_tag: str,
+    /// The message's number on its channel.
+    pub delivery_tag: u64,
+    /// True if it was delivered before, so it may have been handled already.
+    pub redelivered: bool,
+    /// Where it was published. Empty for the default exchange.
+    pub exchange: str,
+    pub routing_key: str,
+    pub properties: Properties,
+    pub body: Vec<u8>,
+    /// How many messages are left in the queue. Only [[Channel.get]] knows.
+    pub message_count: Option<u32> = .None,
+    /// Which channel it came from. No other can acknowledge it.
+    pub channel_id: u64 = 0,
+}
+
+/// A mandatory message that no queue wanted.
+@derive(Eq)
+pub struct Return {
+    /// 312 if there was no queue to route it to.
+    pub code: u16,
+    pub text: str,
+    pub exchange: str,
+    pub routing_key: str,
+    pub properties: Properties,
+    pub body: Vec<u8>,
+}
+
+/// Log delivery metadata without printing application payloads or headers.
+impl std.Show for Delivery {
+    fn show(d: Self, mut out: str) {
+        out.push("Delivery { delivery_tag: ${d.delivery_tag}, redelivered: ${d.redelivered}, body: ${d.body.len()} bytes }")
+    }
+}
+
+impl std.Show for Return {
+    fn show(r: Self, mut out: str) { out.push("Return { code: ${r.code}, body: ${r.body.len()} bytes }") }
+}

@@ -1,0 +1,288 @@
+/// The same scenarios on [[amqp.Fake]] and on a real server, so that the two can't drift apart.
+///
+/// Set `AMQP_TEST_URL` to a RabbitMQ server these tests may use: they create and delete queues and
+/// exchanges whose names start with `blood_amqp_`. Without it, they only use the fake.
+namespace amqp.tests
+
+/// A connection to the real server, or `.None` when none is configured.
+priv fn live() -> Option<amqp.Connection> needs { amqp.Io, std.sys.Env } fails { amqp.Error } {
+    let .Some(url) = std.sys.Env.var("AMQP_TEST_URL") else { return .None }
+    .Some(amqp.Connection.connect(url)?)
+}
+
+@derive(Copy)
+enum Scenario { Basics, Mistakes, Routing, Returns, Prefetch, Deletion, Large, Worker }
+
+fn play(s: Scenario, connection: amqp.Connection, real: bool) needs { amqp.Io, std.sys.Env, std.test.Asserts } fails { amqp.Error } {
+    match s {
+        .Basics => basics(connection)?,
+        .Mistakes => mistakes(connection)?,
+        .Routing => routing(connection)?,
+        .Returns => returns(connection)?,
+        .Prefetch => prefetch(connection, real)?,
+        .Deletion => deletion(connection)?,
+        .Large => large(connection)?,
+        .Worker => worker(connection)?,
+    }
+}
+
+fn on_both(s: Scenario) needs { amqp.Io, std.sys.Env, std.test.Asserts } fails { amqp.Error } {
+    on_fake(s)?
+    if move live()? is .Some(connection) {
+        defer connection.close()
+        play(s, connection, true)?
+    }
+}
+
+fn on_fake(s: Scenario) needs { amqp.Io, std.sys.Env, std.test.Asserts } fails { amqp.Error } {
+    let fake = amqp.Fake.new()
+    defer fake.close()
+    let connection = fake.connect()?
+    defer connection.close()
+    play(s, connection, false)?
+}
+
+priv fn text_of(d: amqp.Delivery) -> str { std.text.from_utf8_lossy(d.body) }
+
+/// A queue that goes away with the connection.
+priv fn temporary(channel: amqp.Channel, arguments: amqp.Table = amqp.Table.new()) -> str needs { amqp.Io } fails { amqp.Error } {
+    channel.queue_declare("", amqp.QueueDeclareOptions { exclusive: true, durable: false, arguments: arguments.clone() })?.name
+}
+
+fn basics(connection: amqp.Connection) needs { amqp.Io, std.test.Asserts } fails { amqp.Error } {
+    let channel = connection.create_channel()?
+    defer channel.close()
+    let q = channel.queue_declare("", amqp.QueueDeclareOptions { exclusive: true, durable: false })?
+    assert q.name.starts_with("amq.gen-") && q.message_count == 0
+
+    assert channel.publish("", q.name, "one")? == 0
+    channel.confirm_select()?
+    assert channel.publish("", q.name, "two", amqp.Properties { kind: .Some("greeting"), headers: every_value() })? == 1
+    channel.wait_for_confirms()?
+    assert channel.queue_declare_passive(q.name)?.message_count == 2
+    let .Some(first) = channel.get(q.name)? else { fail amqp.Error.Protocol("nothing there") }
+    assert text_of(first) == "one" && first.message_count == .Some(1) && !first.redelivered
+    channel.nack(first)?
+
+    let consumer = channel.consume(q.name)?
+    let .Some(again) = consumer.next()? else { fail amqp.Error.Protocol("no message") }
+    assert text_of(again) == "one" && again.redelivered && again.consumer_tag == consumer.tag()
+    let .Some(second) = consumer.next()? else { fail amqp.Error.Protocol("no message") }
+    assert text_of(second) == "two" && second.properties.kind == .Some("greeting")
+    // RabbitMQ sorts headers by name.
+    assert second.properties.headers.len() == every_value().len()
+    for field in every_value().fields() { assert second.properties.headers.get_view(field.name) == .Some(field.value) }
+    channel.ack(second, true)?
+    assert consumer.next_timeout(50)? == .None && !consumer.is_cancelled()
+    channel.cancel(consumer.tag())?
+    assert consumer.next()? == .None && consumer.is_cancelled()
+    assert channel.queue_delete(q.name)? == 0
+}
+
+test "publish, get, consume and acknowledge" { provide { std.sys.Host } { on_both(.Basics)? } }
+
+fn mistakes(connection: amqp.Connection) needs { amqp.Io, std.test.Asserts } fails { amqp.Error } {
+    let good = connection.create_channel()?
+    defer good.close()
+    let bad = connection.create_channel()?
+    let missing = try bad.queue_declare_passive("blood_amqp_missing")
+    assert missing is .Err(.ChannelClosed(why)) && why.code == 404 && why.class_id == 50 && why.method_id == 10
+    // Later calls get the same answer, and the connection goes on.
+    assert (try bad.publish("", "x", "y")) is .Err(.ChannelClosed(_))
+    assert (try bad.queue_declare("")) is .Err(e) && !e.is_connection_lost() && e.code() == .Some(404)
+    assert !bad.is_open() && good.is_open() && connection.is_open()
+    bad.close()
+
+    let q = "blood_amqp_settings"
+    let _ = good.queue_declare(q, amqp.QueueDeclareOptions { exclusive: true, durable: false })?
+    // The number of the closed channel is used again.
+    let next = connection.create_channel()?
+    defer next.close()
+    let other = try next.queue_declare(q, amqp.QueueDeclareOptions { exclusive: true, durable: false, arguments: amqp.Table.new().with("x-max-length", 1i32) })
+    assert other is .Err(e) && e.code() == .Some(406)
+    assert good.queue_declare_passive(q)?.name == q
+}
+
+test "a mistake closes its channel, and nothing else" { provide { std.sys.Host } { on_both(.Mistakes)? } }
+
+fn routing(connection: amqp.Connection) needs { amqp.Io, std.test.Asserts } fails { amqp.Error } {
+    let ch = connection.create_channel()?
+    defer ch.close()
+    for name in ["blood_amqp_main", "blood_amqp_dead", "blood_amqp_after"] { ch.exchange_delete(name)? }
+    ch.exchange_declare("blood_amqp_dead", "topic")?
+    ch.exchange_declare("blood_amqp_main", "topic", amqp.ExchangeDeclareOptions { arguments: amqp.Table.new().with("alternate-exchange", "blood_amqp_dead") })?
+    ch.exchange_declare("blood_amqp_after", "fanout", amqp.ExchangeDeclareOptions { durable: false, auto_delete: true, internal: true })?
+    ch.exchange_declare_passive("blood_amqp_after")?
+    ch.exchange_bind("blood_amqp_after", "blood_amqp_main", "copy.#")?
+
+    let work = temporary(ch, amqp.Table.new().with("x-dead-letter-exchange", "blood_amqp_dead").with("x-message-ttl", 60_000i32))?
+    let dead = temporary(ch)?
+    let copies = temporary(ch)?
+    ch.queue_bind(work, "blood_amqp_main", "bot.7.shard.*.#")?
+    ch.queue_bind(dead, "blood_amqp_dead", "#")?
+    ch.queue_bind(copies, "blood_amqp_after", "")?
+    ch.confirm_select()?
+    let _ = ch.publish("blood_amqp_main", "bot.7.shard.3.MESSAGE", "work")?
+    let _ = ch.publish("blood_amqp_main", "bot.8.shard.3.MESSAGE", "unroutable")?
+    let _ = ch.publish("blood_amqp_main", "copy.this", "copy")?
+    ch.wait_for_confirms()?
+
+    let .Some(m) = ch.get(work)? else { fail amqp.Error.Protocol("no work") }
+    assert text_of(m) == "work" && m.exchange == "blood_amqp_main" && m.routing_key == "bot.7.shard.3.MESSAGE"
+    ch.reject(m, false)?
+    let consumer = ch.consume(dead)?
+    let seen: Vec<str> = []
+    while seen.len() < 2 {
+        let .Some(d) = consumer.next()? else { break }
+        if text_of(d) == "work" {
+            let .Some(.Array(deaths)) = d.properties.headers.get_view("x-death") else { fail amqp.Error.Protocol("no x-death") }
+            assert deaths[0] is .Table(t) && t.get_view("reason") is .Some(.Str(why)) && why == "rejected"
+        }
+        seen.push(text_of(d))
+        ch.ack(d)?
+    }
+    seen.sort()
+    assert seen == ["unroutable", "work"]
+    assert ch.get(copies)? is .Some(c) && text_of(c) == "copy"
+
+    ch.exchange_unbind("blood_amqp_after", "blood_amqp_main", "copy.#")?
+    ch.queue_unbind(work, "blood_amqp_main", "bot.7.shard.*.#")?
+    for name in ["blood_amqp_main", "blood_amqp_dead"] { ch.exchange_delete(name)? }
+}
+
+test "exchanges route, chain and dead-letter" { provide { std.sys.Host } { on_both(.Routing)? } }
+
+fn returns(connection: amqp.Connection) needs { amqp.Io, std.test.Asserts } fails { amqp.Error } {
+    let ch = connection.create_channel()?
+    defer ch.close()
+    ch.confirm_select()?
+    for i in 0..20u64 { assert ch.publish("", "blood_amqp_nowhere", "nr $i", amqp.Properties { message_id: .Some("$i") }, true)? == i + 1 }
+    ch.wait_for_confirm(3)?
+    ch.wait_for_confirms()?
+    assert ch.unconfirmed().is_empty()
+    let back = ch.take_returns()?
+    assert back.len() == 20 && back[7].code == 312 && back[7].routing_key == "blood_amqp_nowhere" && back[7].properties.message_id == .Some("7")
+    assert ch.take_returns()?.is_empty()
+}
+
+test "mandatory messages come back before they are confirmed" { provide { std.sys.Host } { on_both(.Returns)? } }
+
+fn prefetch(connection: amqp.Connection, real: bool) needs { amqp.Io, std.sys.Env, std.test.Asserts } fails { amqp.Error } {
+    for global in [false, true] {
+        let ch = connection.create_channel()?
+        defer ch.close()
+        let first = temporary(ch)?
+        let second = temporary(ch)?
+        ch.confirm_select()?
+        for i in 0..5u64 { for q in [first.clone(), second.clone()] { let _ = ch.publish("", q, "$i")? } }
+        ch.wait_for_confirms()?
+        ch.qos(2, global)?
+        let a = ch.consume(first)?.tag()
+        let b = ch.consume(second)?.tag()
+        let held: Vec<amqp.Delivery> = []
+        while ch.next_event(300)? is .Some(.Delivery(d)) { held.push(d.clone()) }
+        // RabbitMQ 4 can be set up to read a limit for the channel as one for each consumer, and newer
+        // versions do that unless `deprecated_features.permit.global_qos` is on.
+        let permitted = !real || std.sys.Env.var("AMQP_TEST_GLOBAL_QOS") is .Some(_)
+        assert held.len() == 4 || global
+        assert held.len() == 2 || !global || !permitted
+        ch.ack(held[held.len() - 1], true)?
+        assert ch.next_event(1000)? is .Some(.Delivery(d)) && (d.consumer_tag == a || d.consumer_tag == b)
+    }
+}
+
+test "prefetch counts for each consumer, or for the channel" { provide { std.sys.Host } { on_both(.Prefetch)? } }
+
+fn deletion(connection: amqp.Connection) needs { amqp.Io, std.test.Asserts } fails { amqp.Error } {
+    let ch = connection.create_channel()?
+    defer ch.close()
+    let q = temporary(ch)?
+    let consumer = ch.consume(q)?
+    let other = connection.create_channel()?
+    defer other.close()
+    let r = temporary(other)?
+    let _ = other.queue_delete(q)?
+    // Every task that asks finds out, and the channel goes on.
+    for _ in 0..2 { assert (try consumer.next()) == .Err(.ConsumerCancelled(consumer.tag())) }
+    assert consumer.is_cancelled() && ch.is_open()
+    let _ = other.consume(r, amqp.ConsumeOptions { consumer_tag: "again" })?
+    let _ = ch.queue_delete(r)?
+    assert other.next_event(5000)? == .Some(.Cancelled { consumer_tag: "again" }) && other.next_event(10)? == .None
+    // The name of a consumer that ended can be used again.
+    let s = temporary(ch)?
+    let renewed = ch.consume(s, amqp.ConsumeOptions { consumer_tag: consumer.tag() })?
+    let _ = ch.publish("", s, "x")?
+    assert renewed.next()? is .Some(d) && text_of(d) == "x"
+}
+
+test "a deleted queue ends its consumer" { provide { std.sys.Host } { on_both(.Deletion)? } }
+
+fn large(connection: amqp.Connection) needs { amqp.Io, std.test.Asserts } fails { amqp.Error } {
+    let ch = connection.create_channel()?
+    defer ch.close()
+    let q = temporary(ch)?
+    let consumer = ch.consume(q)?
+    for size in [0u64, 1, 131_063, 131_064, 131_065, 262_128, 9_000_000] {
+        let body: Vec<u8> = [(i * 31 % 251).to_u8() for i in 0..size]
+        let _ = ch.publish("", q, body)?
+        let .Some(d) = consumer.next()? else { fail amqp.Error.Protocol("no message") }
+        assert d.body == body
+        ch.ack(d)?
+    }
+}
+
+test "large messages arrive whole" { provide { std.sys.Host } { on_both(.Large)? } }
+
+/// One channel serves many queues, moves messages on, and answers requests: what a Discord bot does
+/// that gets its events from a gateway.
+fn worker(connection: amqp.Connection) needs { amqp.Io, std.test.Asserts } fails { amqp.Error } {
+    let ch = connection.create_channel()?
+    defer ch.close()
+    ch.qos(320)?
+    let (events, dead) = ("blood_amqp_events", "blood_amqp_events_dead")
+    ch.exchange_delete(events)?
+    ch.exchange_delete(dead)?
+    ch.exchange_declare(dead, "topic")?
+    ch.exchange_declare(events, "topic", amqp.ExchangeDeclareOptions { arguments: amqp.Table.new().with("alternate-exchange", dead) })?
+    let one_active = amqp.Table.new().with("x-single-active-consumer", true)
+    let tags: Vec<str> = []
+    for shard in 0..3u64 {
+        let q = temporary(ch, one_active)?
+        ch.queue_bind(q, events, "bot.7.shard.$shard.#")?
+        tags.push(ch.consume(q)?.tag())
+    }
+    let inbox = temporary(ch)?
+    let urgent = ch.consume(inbox, amqp.ConsumeOptions { consumer_tag: "urgent", arguments: amqp.Table.new().with("x-priority", 100i32) })?.tag()
+    let replies = temporary(ch)?
+    ch.confirm_select()?
+
+    // An event without a shard comes in, and goes on to the queue of its shard with all its properties.
+    let _ = ch.publish("", inbox, "ready", amqp.Properties { message_id: .Some("m1"), headers: amqp.Table.new().with("bot", "7") })?
+    let .Some(.Delivery(first)) = ch.next_event(5000)? else { fail amqp.Error.Protocol("nothing came") }
+    assert first.consumer_tag == urgent
+    let _ = ch.publish(events, "bot.7.shard.2.global.READY", first.body, first.properties)?
+    ch.ack(first)?
+    let .Some(.Delivery(moved)) = ch.next_event(5000)? else { fail amqp.Error.Protocol("nothing came") }
+    assert moved.consumer_tag == tags[2] && moved.properties == first.properties && moved.body == first.body
+    ch.ack(moved)?
+
+    // A request gets its answer, with the number that belongs to it.
+    let _ = ch.publish(events, "bot.7.shard.0.CONTROL", "stats?", amqp.Properties { reply_to: .Some(replies.clone()), correlation_id: .Some("42") })?
+    let .Some(.Delivery(request)) = ch.next_event(5000)? else { fail amqp.Error.Protocol("nothing came") }
+    let _ = ch.publish("", request.properties.reply_to ?? "", "fine", amqp.Properties { correlation_id: request.properties.correlation_id.clone() })?
+    ch.ack(request)?
+    ch.wait_for_confirms()?
+    assert ch.get(replies)? is .Some(answer) && answer.properties.correlation_id == .Some("42") && text_of(answer) == "fine"
+
+    // After one consumer is cancelled, the others go on.
+    ch.cancel(tags[0])?
+    let _ = ch.publish(events, "bot.7.shard.0.LATE", "waits")?
+    let _ = ch.publish(events, "bot.7.shard.1.NOW", "comes")?
+    let .Some(.Delivery(now)) = ch.next_event(5000)? else { fail amqp.Error.Protocol("nothing came") }
+    assert now.consumer_tag == tags[1] && ch.next_event(100)? == .None
+    ch.nack(now, amqp.NackOptions { requeue: false })?
+    ch.exchange_delete(events)?
+    ch.exchange_delete(dead)?
+}
+
+test "one channel can serve many queues" { provide { std.sys.Host } { on_both(.Worker)? } }

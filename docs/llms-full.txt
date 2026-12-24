@@ -1,0 +1,1747 @@
+# amqp: RabbitMQ client for Blood
+
+> amqp is a RabbitMQ client for the Blood programming language, with publisher confirms, consumers, recovery and a fake broker for tests.
+
+---
+
+Source: https://infinitytmbots.github.io/amqp.blood/
+
+# amqp
+
+A RabbitMQ client for the [Blood](https://blood-lang.org) programming language. It speaks AMQP 0-9-1, declares queues and exchanges, publishes with confirms, and consumes.
+
+> Not for production yet. Blood is early pre-alpha, and its cryptography and TLS, which `amqps://` relies on, are unaudited.
+> This version is built and tested with Blood 0.0.21 and RabbitMQ 4.4.2 and 3.13.7.
+
+## Install
+
+Start a server to try things out:
+
+```sh
+docker run --rm -p 127.0.0.1:5672:5672 rabbitmq:4
+```
+
+Put this in your `package.blood`, then run `blood pkg lock`. The `caps` and `grants` let the client use the network.
+
+```rust
+Package {
+    name: "app"
+    entry: "app.main"
+    deps: [
+        Dep {
+            name: "amqp"
+            source: .Git { url: "https://github.com/infinitytmbots/amqp.blood", tag: "v0.1.0" }
+            caps: [.Clock, .Fs, .Net, .Random]
+        }
+    ]
+    grants: [
+        Grant { via: ["amqp", "tls"], caps: [.Fs] }
+        Grant { via: ["amqp", "tls.io"], caps: [.Fs, .Net] }
+    ]
+}
+```
+
+## First program
+
+```rust
+namespace app
+
+pub fn main() fails { std.sys.IoError, amqp.Error } {
+    provide { std.sys.Host } {
+        let connection = amqp.Connection.connect("amqp://localhost")?
+        defer connection.close()
+        let channel = connection.create_channel()?
+        defer channel.close()
+
+        channel.queue_declare("hello")?
+        channel.publish("", "hello", "Hello, Blood!")?
+
+        let consumer = channel.consume("hello")?
+        if consumer.next()? is .Some(message) {
+            std.sys.Stdio.write_out("${std.text.from_utf8_lossy(message.body)}\n")?
+            channel.ack(message)?
+        }
+    }
+}
+```
+
+It prints `Hello, Blood!`.
+
+## Three things to know
+
+- Functions that use the client declare `needs { amqp.Io }`.
+- Connections and channels must be closed. Forgetting is a compile error, and `defer x.close()` takes care of it.
+- A mistake, such as a queue that doesn't exist, closes its channel. The connection and its other channels go on.
+
+## Where next
+
+- [Connect](https://infinitytmbots.github.io/amqp.blood/connect.html): addresses, TLS, heartbeats and settings
+- [Queues and exchanges](https://infinitytmbots.github.io/amqp.blood/queues-and-exchanges.html)
+- [Publish](https://infinitytmbots.github.io/amqp.blood/publish.html): properties, confirms and returned messages
+- [Consume](https://infinitytmbots.github.io/amqp.blood/consume.html): acknowledgements and prefetch
+- [Reconnect](https://infinitytmbots.github.io/amqp.blood/reconnect.html): carry on after a failure
+- [Errors](https://infinitytmbots.github.io/amqp.blood/errors.html)
+- [Testing](https://infinitytmbots.github.io/amqp.blood/testing.html): test your app without a server
+- [Security and limits](https://infinitytmbots.github.io/amqp.blood/security-and-limits.html): read this before you deploy
+- [Reference](https://infinitytmbots.github.io/amqp.blood/reference/): every public function and type
+
+---
+
+Source: https://infinitytmbots.github.io/amqp.blood/connect.html
+
+# Connect
+
+`Connection.connect` takes an address, connects and logs in.
+
+```text
+amqp://localhost
+amqp://user:password@rabbit.example.com:5672/shop
+amqps://user:password@rabbit.example.com/shop?heartbeat=30
+```
+
+The part after the host is the virtual host. Without one it is `/`. Reserved characters must be percent-encoded: `p@ss` becomes `p%40ss`, and a virtual host called `/a` becomes `/%2Fa`.
+
+> `amqp://` is plain text: anybody on the way can read the password and all messages. Use `amqps://` outside your own machine or private network.
+
+## Channels
+
+One connection is enough for most apps. The work happens on channels, which are cheap. Give each task its own.
+
+```rust
+fn publish_all(connection: amqp.Connection, names: Vec<str>) -> Vec<Result<(), amqp.Error>> needs { amqp.Io, std.tasks.Tasks } {
+    std.tasks.par_map(names, { name => try publish_one(connection, name) })
+}
+
+fn publish_one(connection: amqp.Connection, name: str) needs { amqp.Io } fails { amqp.Error } {
+    let channel = connection.create_channel()?
+    defer channel.close()
+    let _ = channel.publish("", "names", name)?
+}
+```
+
+## Heartbeats
+
+Client and server tell each other every few seconds that they are still there. This library does that whenever some task waits in one of its calls. No extra task is needed for that.
+
+If your code can be busy for longer than the heartbeat, a minute by default, without calling the library, the server hangs up. Then let another task run the connection:
+
+```rust
+fn work_slowly(connection: amqp.Connection) needs { amqp.Io, std.tasks.Tasks } fails { amqp.Error } {
+    race {
+        connection.run()?,
+        work(connection)?,
+    }
+}
+```
+
+`race` ends both as soon as one of them ends. This needs a root with `provide { std.sys.Host, std.tasks.PoolTasks }`.
+
+## When the server is short of memory
+
+RabbitMQ then takes no messages from anybody. `publish` waits until that is over, and fails with `Error.Blocked` when time runs out. `Connection.blocked()` tells the reason, and `Connection.next_event` waits for the news. Consuming goes on.
+
+## Settings in code
+
+Read an address into a `Config`, change it, and connect.
+
+```rust
+fn connect_carefully(url: str) -> amqp.Connection needs { amqp.Io } fails { amqp.Error } {
+    let config = amqp.Config.from_url(url)?
+    config.connection_name = "checkout"
+    config.timeout_ms = 5_000
+    amqp.Connection.connect_with(config)?
+}
+```
+
+| Option in the address | Field | Default | |
+|---|---|---|---|
+| `heartbeat` | `heartbeat` | 60 | seconds, 0 turns it off |
+| `connection_timeout` | `connection_timeout_ms` | 30,000 | for connecting, with TLS and login |
+| `channel_max` | `channel_max` | 2047 | channels at once |
+| `frame_max` | `frame_max` | 131,072 | bytes |
+| `cacertfile` | `tls_ca_file` | the system's | PEM file with the authorities to trust |
+| | `timeout_ms` | 30,000 | for each call that waits for the server, 0 means none |
+| | `max_message_size` | 134,217,728 | bytes, a larger message ends the connection |
+| | `connection_name` | | shown in RabbitMQ's logs and management pages |
+
+Unknown options are refused.
+
+---
+
+Source: https://infinitytmbots.github.io/amqp.blood/queues-and-exchanges.html
+
+# Queues and exchanges
+
+Messages are published to an exchange, which hands them to the queues bound to it.
+
+```rust
+fn set_up(channel: amqp.Channel) needs { amqp.Io } fails { amqp.Error } {
+    channel.exchange_declare("shop", "topic")?
+    channel.exchange_declare("shop.failed", "fanout")?
+    let arguments = amqp.Table.new().with("x-queue-type", "quorum").with("x-dead-letter-exchange", "shop.failed")
+    channel.queue_declare("orders", amqp.QueueDeclareOptions { arguments })?
+    channel.queue_bind("orders", "shop", "order.*")?
+}
+```
+
+Declaring something that is already there does nothing, if the settings are the same. Otherwise it fails with code 406.
+
+Queues and exchanges are durable unless you say otherwise: they survive a restart of the server. Messages only do if they are published with `delivery_mode: .Some(.Persistent)`.
+
+## Arguments
+
+Numbers need a type, such as `60_000i32`.
+
+| Argument of a queue | |
+|---|---|
+| `x-queue-type` | `classic`, `quorum` or `stream` |
+| `x-message-ttl` | how long messages may wait, in milliseconds |
+| `x-expires` | delete the queue when nobody used it for this long, in milliseconds |
+| `x-dead-letter-exchange`, `x-dead-letter-routing-key` | where refused and expired messages go |
+| `x-max-length`, `x-overflow` | how many messages it holds, and what happens with more |
+| `x-max-priority` | the highest priority messages can have, for classic queues. Quorum queues have priorities anyway |
+| `x-single-active-consumer` | only one consumer gets messages at a time |
+| `x-delivery-limit` | how often a quorum queue delivers a message again after a failure, 20 by default |
+
+An exchange has `alternate-exchange`, for messages that fit no binding. [RabbitMQ's documentation](https://www.rabbitmq.com/docs/queues#optional-arguments) explains them all.
+
+## Temporary queues
+
+With an empty name, the server chooses one. An exclusive queue belongs to its connection, and goes away with it.
+
+```rust
+fn listen(channel: amqp.Channel, pattern: str) -> amqp.Consumer from { channel } needs { amqp.Io } fails { amqp.Error } {
+    let queue = channel.queue_declare("", amqp.QueueDeclareOptions { exclusive: true, durable: false })?.name
+    channel.queue_bind(queue, "shop", pattern)?
+    channel.consume(queue)?
+}
+```
+
+## What RabbitMQ 4 changed
+
+- **Mirrored classic queues** are gone since 4.0. Use quorum queues to keep copies on several servers.
+- **Temporary queues must be exclusive** since 4.3. A queue with `durable: false` alone is refused.
+- **Messages** may have 16 MiB by default since 4.0. The server's `max_message_size` changes that.
+- **The delivery limit** of quorum queues counts `reject` with `requeue`, but since 4.3 not `nack`. So use `reject` for messages that your code fails on.
+- **The prefetch limit for a whole channel** is on its way out: see [Consume](https://infinitytmbots.github.io/amqp.blood/consume.html#prefetch).
+
+## Look without creating
+
+`queue_declare_passive` returns how many messages and consumers a queue has. If there is no such queue, the server closes the channel, so use one just for this:
+
+```rust
+fn has_queue(connection: amqp.Connection, name: str) -> bool needs { amqp.Io } fails { amqp.Error } {
+    let channel = connection.create_channel()?
+    defer channel.close()
+    match (try channel.queue_declare_passive(name)) {
+        .Ok(_) => true,
+        .Err(.ChannelClosed(why)) if why.code == 404 => false,
+        .Err(e) => fail e.clone(),
+    }
+}
+```
+
+---
+
+Source: https://infinitytmbots.github.io/amqp.blood/publish.html
+
+# Publish
+
+```rust
+fn place_order(channel: amqp.Channel, order: str) needs { amqp.Io } fails { amqp.Error } {
+    channel.confirm_select()?
+    channel.publish("shop", "order.placed", order, amqp.Properties { delivery_mode: .Some(.Persistent) })?
+    channel.wait_for_confirms()?
+}
+```
+
+The arguments are the exchange, the routing key and the body, which is text or bytes. The exchange `""` hands a message straight to the queue that is called like the routing key.
+
+`publish` alone returns once the message has left your machine. A broken connection can leave the outcome unknown. If the exchange doesn't exist, a later call reports the channel error.
+
+## Confirms
+
+Open a channel with `connection.create_confirm_channel()?` or call `channel.confirm_select()?` before publishing. Without confirms, `publish` returns 0 and both waits fail with `Error.Argument`.
+
+`wait_for_confirms` waits for all publications through the start of the call and reports each new refusal once. `wait_for_confirm(number)` rejects zero and numbers that haven't been issued. A repeated lookup still reports a refusal, even after a batch wait. The channel remembers the last 4,096 reported refusals. Older lookups can fail with `Error.Argument`.
+
+Messages are numbered from 1 on each channel. `publish` returns the number, `wait_for_confirm(number)` waits for one, and `unconfirmed()` lists those without an answer. A refusal counts as an answer. After a lost connection, check individual results to include refusals in the retry list. Use a dedicated channel for each publishing task so another task cannot consume a batch result or a return.
+
+This example assumes the exchange and bindings exist and the consumers deduplicate by order ID.
+
+```rust
+fn publish_safely(channel: amqp.Channel, orders: Vec<str>) -> Vec<str> needs { amqp.Io } fails { amqp.Error } {
+    let numbers: Vec<u64> = []
+    let sent: Result<(), amqp.Error> = try {
+        channel.confirm_select()?
+        for order in orders { numbers.push(channel.publish("shop", "order.placed", order)?) }
+        channel.wait_for_confirms()?
+        .Ok(())
+    } catch { e => .Err(e) }
+    match sent {
+        .Ok(_) => [],
+        // Some queues may already have accepted a refused publish. Deduplicate by order ID.
+        .Err(.Nacked(refused)) => [orders[i].clone() for i in 0..orders.len() if refused.contains(numbers[i])],
+        .Err(e) if e.is_connection_lost() => {
+            let retry: Vec<str> = []
+            for i in 0..orders.len() {
+                if i >= numbers.len() || (try channel.wait_for_confirm(numbers[i])) is .Err(_) {
+                    retry.push(orders[i].clone())
+                }
+            }
+            retry
+        },
+        .Err(e) => fail e.clone(),
+    }
+}
+```
+
+**Retrying can create duplicates.** If one destination queue refuses a message, another may already have accepted it. An unanswered message may also have arrived. Keep a stable order ID across retries and have consumers record it with their work. Setting `message_id` alone does not deduplicate deliveries.
+
+## Messages that nobody wants
+
+The server drops a message that fits no queue, and confirms it. To get it back, publish it as mandatory. Check returns after waiting for confirms.
+
+```rust
+fn publish_or_fail(channel: amqp.Channel, key: str, body: str) -> bool needs { amqp.Io } fails { amqp.Error } {
+    channel.confirm_select()?
+    channel.publish("shop", key, body, amqp.Properties {}, true)?
+    channel.wait_for_confirms()?
+    channel.take_returns()?.is_empty()
+}
+```
+
+## Properties
+
+All fields of `Properties` are optional: `content_type`, `content_encoding`, `headers`, `delivery_mode`, `priority`, `correlation_id`, `reply_to`, `expiration`, `message_id`, `timestamp`, `kind`, `user_id` and `app_id`. AMQP calls `kind` "type". `expiration` is milliseconds as text, such as `"60000"`.
+
+Headers are a `Table`, like the arguments of a queue. RabbitMQ sorts them by name.
+
+## Transactions
+
+`tx_select`, `tx_commit` and `tx_rollback` are there for code that needs them. Confirms are much faster.
+
+---
+
+Source: https://infinitytmbots.github.io/amqp.blood/consume.html
+
+# Consume
+
+```rust
+fn resize_images(channel: amqp.Channel) needs { amqp.Io } fails { amqp.Error } {
+    channel.queue_declare("images")?
+    // At most ten images at a time wait here.
+    channel.qos(10)?
+    let consumer = channel.consume("images")?
+    while consumer.next()? is .Some(message) {
+        if resize(message.body) { channel.ack(message)? } else { channel.reject(message, false)? }
+    }
+}
+```
+
+`next` waits for a message, and `next_timeout(ms)` waits only so long. After `channel.cancel(consumer.tag())`, `next` drains any deliveries already buffered for that consumer and then returns `.None`. Reusing the tag starts a separate consumer. The old handle can never read its deliveries.
+
+The server can cancel a consumer too, for example because the queue was deleted. Then `next` fails with `Error.ConsumerCancelled`, so that your app doesn't stop working without a word. [`with_recovery`](https://infinitytmbots.github.io/amqp.blood/reconnect.html) starts over in that case.
+
+## Say what became of each message
+
+| | |
+|---|---|
+| `ack(message)` | handled, forget it |
+| `reject(message)` | deliver it again, maybe at once |
+| `reject(message, false)` | drop it, or send it to the queue's dead-letter exchange |
+| `nack(message, options)` | like `reject`, and can include all earlier messages |
+
+A message without an answer is delivered again when its channel or connection closes. So the same message can come twice, with `redelivered` set. 
+An answer may take half an hour by default. What happens then depends on the server: RabbitMQ 4.3 and later cancel the consumer, and only for quorum queues. Older ones close the channel. The argument `x-consumer-timeout` changes the time.
+
+With `ConsumeOptions { no_ack: true }` the server needs no answers. That is faster, but messages are lost if your app stops.
+
+## Prefetch
+
+`qos(count)` limits how many unanswered messages each consumer has. Always set it: otherwise the server sends the whole queue, and your app has to hold it in memory.
+
+`qos(count, true)` is one limit for all consumers of the channel together.
+
+> RabbitMQ is phasing the limit for a whole channel out. From 4.3 it counts for each consumer instead, and nothing reports that. `deprecated_features.permit.global_qos = true` in the server's configuration brings it back for now. Quorum queues don't work with it at all: the server closes the connection with code 540.
+>
+> To limit the work of a whole app, count it in the app, or use one consumer for each channel.
+
+## Many queues, one task
+
+A consumer's `next` only sees its own queue. `next_event` takes the messages of all consumers of the channel, in the order they arrive:
+
+```rust
+fn serve(channel: amqp.Channel, queues: Vec<str>) needs { amqp.Io } fails { amqp.Error } {
+    channel.qos(50)?
+    for queue in queues { let _ = channel.consume(queue, amqp.ConsumeOptions { consumer_tag: queue.clone() })? }
+    while channel.next_event(1000)? is .Some(event) {
+        match event {
+            .Delivery(message) => {
+                handle(message.consumer_tag, message.body)
+                channel.ack(message)?
+            },
+            .Cancelled { consumer_tag } => fail .Argument("the queue ${consumer_tag} is gone"),
+        }
+    }
+}
+```
+
+This one stops when nothing has come for a second.
+
+## Many tasks, one queue
+
+Tasks can call `next` on the same consumer. Each message goes to one of them.
+
+```rust
+fn resize_in_parallel(channel: amqp.Channel) needs { amqp.Io, std.tasks.Tasks } fails { amqp.Error } {
+    channel.qos(8)?
+    let consumer = channel.consume("images")?
+    let _ = all { resize_next(channel, consumer)?, resize_next(channel, consumer)?, resize_next(channel, consumer)?, resize_next(channel, consumer)? }
+}
+
+fn resize_next(channel: amqp.Channel, consumer: amqp.Consumer) needs { amqp.Io } fails { amqp.Error } {
+    while consumer.next()? is .Some(message) {
+        if resize(message.body) { channel.ack(message)? } else { channel.reject(message, false)? }
+    }
+}
+```
+
+## Take a single message
+
+`channel.get(queue)` returns a message or `.None`, without a consumer. It takes a round trip for each message, so it doesn't suit a queue with many.
+
+---
+
+Source: https://infinitytmbots.github.io/amqp.blood/reconnect.html
+
+# Reconnect
+
+A connection that breaks takes its channels, consumers and temporary queues with it. `with_recovery` connects again and runs your function from the start, so that it sets everything up again:
+
+```rust
+fn work(connection: amqp.Connection) needs { amqp.Io } fails { amqp.Error } {
+    let channel = connection.create_channel()?
+    defer channel.close()
+    set_up(channel)?
+    resize_images(channel)?
+}
+
+fn work_for_ever(config: amqp.Config) needs { amqp.Io, std.sys.Stdio } fails { amqp.Error } {
+    amqp.with_recovery(config, amqp.Recovery {}, { why, delay_ms =>
+        std.sys.Stdio.eprintln("$why. Trying again in $delay_ms ms.")
+    }) { connection => try work(connection) }?
+}
+```
+
+This is the same idea as the `setup` function of `amqplib`. Nothing is declared behind your back.
+
+- It also waits for a server that isn't up yet.
+- The first wait is 0.1 seconds. Each one after it is about twice as long, up to 30 seconds. `Recovery` changes that, and `max_retries` sets an end.
+- When `work` returns without an error, `with_recovery` returns too.
+
+## What isn't tried again
+
+It starts over after a lost connection, a call that took too long, and a consumer that the server cancelled. Other errors would only repeat, so `with_recovery` fails with them: a refused login, a virtual host that doesn't exist, a certificate that isn't trusted, and mistakes on a channel, such as a queue that exists with other settings. `Error.is_recoverable` tells which is which.
+
+If your function should also start over after a mistake on a channel, catch `Error.ChannelClosed` inside it and open a new channel.
+
+## Recovering deliveries and publishes
+
+- **Consuming:** messages that weren't acknowledged come again, also those that were already handled when the connection broke. Handling a message twice must do no harm.
+- **Acknowledging:** a message from before the failure can't be acknowledged afterwards. That fails with `Error.Argument`, and never hits another message.
+- Use [confirms](https://infinitytmbots.github.io/amqp.blood/publish.html#confirms) to track publishes. `unconfirmed()` excludes refusals. Both refused and unanswered publishes can have reached a queue, so deduplicate retries. Use mandatory publishing and check returns to detect messages that matched no queue.
+
+---
+
+Source: https://infinitytmbots.github.io/amqp.blood/errors.html
+
+# Errors
+
+Every call fails with `amqp.Error`. The first question is what is still usable:
+
+| Error | Channel | Connection | |
+|---|---|---|---|
+| `Argument` | open | open | invalid input or an unavailable confirmation number |
+| `Blocked` | open | open | this publish was never sent |
+| `Nacked` | open | open | at least one destination refused the publish, others may have accepted it |
+| `ConsumerCancelled` | open | open | the server ended a consumer |
+| `ChannelClosed` | closed | open | the server refused something, with a `code` and `text` |
+| `Timeout` | closed, if a call was unanswered | open | |
+| `ConnectionClosed` | closed | closed | the server ended it, with a `code` and `text` |
+| `Network`, `Tls`, `Protocol` | closed | closed | it broke, or never opened |
+| `Auth`, `Config` | | never opened | |
+| `Closed` | closed | | you closed it before |
+| `Cancelled` | closed, if a call was unanswered | open | the task was cancelled |
+
+`e.is_connection_lost()` is true for the ones that take the connection with them. After a failure, settled confirmation results remain available on the original channel handle.
+
+```rust
+fn describe(e: amqp.Error) -> str {
+    match e {
+        .ChannelClosed(why) if why.code == 406 => "it exists with other settings",
+        .ChannelClosed(why) => "refused: ${why.text}",
+        _ if e.is_connection_lost() => "the connection is gone",
+        _ => "$e",
+    }
+}
+```
+
+## Common codes
+
+| Code | Name | Usual reason |
+|---|---|---|
+| 320 | `CONNECTION_FORCED` | the server shuts down, or somebody closed the connection there |
+| 403 | `ACCESS_REFUSED` | the account may not do this, or a queue has an exclusive consumer |
+| 404 | `NOT_FOUND` | no such queue or exchange |
+| 405 | `RESOURCE_LOCKED` | the queue belongs to another connection |
+| 406 | `PRECONDITION_FAILED` | other settings, a message acknowledged twice, or an acknowledgement that took too long |
+| 530 | `NOT_ALLOWED` | no such virtual host, or no access to it |
+| 540, 541 | `NOT_IMPLEMENTED`, `INTERNAL_ERROR` | something this server doesn't have, or no longer has |
+
+## Errors that come late
+
+The server doesn't answer a plain `publish` or `ack`. If one is wrong, for example because the exchange doesn't exist, the server closes the channel, and the next call on it reports that. With confirms, `wait_for_confirms` does.
+
+---
+
+Source: https://infinitytmbots.github.io/amqp.blood/testing.html
+
+# Test your app without a server
+
+`amqp.Fake` is a small broker in memory. Your code gets real connections to it, so channels, consumers, confirms and errors run the same code as in production.
+
+```rust
+test "an order reaches its queue" {
+    provide { std.sys.Host } {
+        let fake = amqp.Fake.new()
+        defer fake.close()
+        let connection = fake.connect()?
+        defer connection.close()
+        let channel = connection.create_channel()?
+        defer channel.close()
+        set_up(channel)?
+        place_order(channel, "three apples")?
+        assert fake.ready("orders") == .Some(1)
+        // Anything can go wrong on a real network.
+        fake.disconnect()
+        assert (try place_order(channel, "a pear")) is .Err(e) && e.is_connection_lost()
+    }
+}
+```
+
+Queues, bindings, acknowledgements, prefetch limits, dead-lettering, mandatory messages and the server's usual errors work. This package runs the same tests on the fake and on RabbitMQ.
+
+| | |
+|---|---|
+| `connect()` | a new connection, all of them see the same queues |
+| `ready(queue)`, `unacked(queue)` | how many messages wait, and how many are delivered but not acknowledged |
+| `disconnect()` | breaks all connections, and keeps the queues |
+| `block(reason)`, `unblock()` | takes no messages, like a server that is short of memory |
+| `nack_next(count)` | refuses the next messages on channels with confirms |
+
+> It refuses `headers` exchanges and transactions. It ignores logins, priorities, lengths and everything about time, so nothing expires. Keep a few tests against a real server for those.
+
+---
+
+Source: https://infinitytmbots.github.io/amqp.blood/security-and-limits.html
+
+# Security and limits
+
+> Not for production yet. Blood is early pre-alpha, and its cryptography and TLS are unaudited.
+
+## Security
+
+- `amqp://` is **plain text**. The login sends the password itself, not a proof of it, so anybody on the way can read it, and all messages. Use `amqps://` for everything but your own machine or a private network. There is no fallback from `amqps://` to plain text.
+- With TLS, the server's certificate and host name are always checked. There is no option to skip that.
+- Printing a `Config` hides the password. Printing a `Delivery` or `Return` omits the body and headers. The server's text after a refused login is left out, because it could contain the password.
+- Other errors carry the server's text, with names of queues and exchanges. Keep it out of public answers.
+- RabbitMQ's account `guest` with the password `guest` only works from the same machine. Make an account for each app, with only the permissions it needs.
+- Everything from the server is checked and limited: frames by `frame_max`, messages by `max_message_size`, and headers to 32 levels of nesting. The decoder is fuzzed.
+- Set a prefetch limit. When 64 MB of messages wait for your code, the connection stops reading until it catches up, unless another call needs an answer.
+- Messages come from whoever may publish to the queue. Treat `body`, `headers` and `reply_to` like any other input.
+
+Please report vulnerabilities [privately](https://github.com/infinitytmbots/amqp.blood/security/advisories/new).
+
+## Limits
+
+Because Blood doesn't have what they need yet:
+
+- **TLS 1.2.** Blood's TLS speaks 1.3 only.
+- **Client certificates**, and with them the login mechanism `EXTERNAL`.
+
+Not built so far:
+
+- OAuth 2 tokens that are renewed on an open connection, several server addresses, proxies, `basic.recover`, and AMQP 1.0.
+- Finding out by itself what was declared before a connection broke. Your function [sets it up again](https://infinitytmbots.github.io/amqp.blood/reconnect.html).
+
+Good to know:
+
+- Tested with RabbitMQ 4.4.2 and 3.13.7 on one server. Clusters, Windows and other AMQP 0-9-1 servers are unverified.
+- Looking up a host name can't be interrupted by a time limit.
+- Text that isn't valid UTF-8, such as a routing key of raw bytes, has the bad parts replaced with U+FFFD.
+
+---
+
+Source: https://infinitytmbots.github.io/amqp.blood/reference/channel.html
+
+# Channel
+
+```rust
+pub struct Channel {
+    // private fields
+}
+```
+
+A channel of a [`Connection`](https://infinitytmbots.github.io/amqp.blood/reference/connection.html#connection): the place to declare, publish and consume.
+
+The server closes a channel when a call on it goes wrong, for example when a queue doesn't exist.
+The call fails with `Error.ChannelClosed`, and so does every later one. Then open a new channel:
+the connection and its other channels go on.
+
+Tasks can share a channel, but one for each is simpler and faster.
+
+## Channel.close
+
+```rust
+pub fn Channel.close(move ch: Channel) needs { Io }
+```
+
+Closes the channel. The server puts messages that weren't acknowledged back into their queues.
+
+## Channel.is_open
+
+```rust
+pub fn Channel.is_open(ch: Channel) -> bool
+```
+
+True until the channel or its connection is closed or lost.
+
+## Channel.queue_declare
+
+```rust
+pub fn Channel.queue_declare(ch: Channel, queue: str, options: QueueDeclareOptions = QueueDeclareOptions {}) -> QueueInfo needs { Io } fails { Error }
+```
+
+Creates a queue, unless it is there already. An existing one must have the same settings.
+
+With an empty name, the server chooses one: see `QueueInfo.name`.
+
+## Channel.queue_declare_passive
+
+```rust
+pub fn Channel.queue_declare_passive(ch: Channel, queue: str) -> QueueInfo needs { Io } fails { Error }
+```
+
+Looks at a queue. If it doesn't exist, this fails and the server closes the channel.
+
+## Channel.queue_bind
+
+```rust
+pub fn Channel.queue_bind(ch: Channel, queue: str, exchange: str, routing_key: str, arguments: Table = Table.new()) needs { Io } fails { Error }
+```
+
+Sends messages from an exchange to a queue, if their routing key fits.
+
+## Channel.queue_unbind
+
+```rust
+pub fn Channel.queue_unbind(ch: Channel, queue: str, exchange: str, routing_key: str, arguments: Table = Table.new()) needs { Io } fails { Error }
+```
+
+Removes a binding with exactly these settings.
+
+## Channel.queue_purge
+
+```rust
+pub fn Channel.queue_purge(ch: Channel, queue: str) -> u32 needs { Io } fails { Error }
+```
+
+Drops the messages in a queue that aren't delivered yet. Returns how many.
+
+## Channel.queue_delete
+
+```rust
+pub fn Channel.queue_delete(ch: Channel, queue: str, options: QueueDeleteOptions = QueueDeleteOptions {}) -> u32 needs { Io } fails { Error }
+```
+
+Deletes a queue. Returns how many messages went with it. A queue that doesn't exist is no error.
+
+## Channel.exchange_declare
+
+```rust
+pub fn Channel.exchange_declare(ch: Channel, exchange: str, kind: str, options: ExchangeDeclareOptions = ExchangeDeclareOptions {}) needs { Io } fails { Error }
+```
+
+Creates an exchange, unless it is there already. An existing one must have the same settings.
+
+`kind` is `direct`, `fanout`, `topic`, `headers`, or a type that a plugin adds.
+
+## Channel.exchange_declare_passive
+
+```rust
+pub fn Channel.exchange_declare_passive(ch: Channel, exchange: str) needs { Io } fails { Error }
+```
+
+Checks that an exchange exists. If it doesn't, this fails and the server closes the channel.
+
+## Channel.exchange_delete
+
+```rust
+pub fn Channel.exchange_delete(ch: Channel, exchange: str, if_unused: bool = false) needs { Io } fails { Error }
+```
+
+Deletes an exchange. With `if_unused`, fails if it has bindings. One that doesn't exist is no error.
+
+## Channel.exchange_bind
+
+```rust
+pub fn Channel.exchange_bind(ch: Channel, destination: str, source: str, routing_key: str, arguments: Table = Table.new()) needs { Io } fails { Error }
+```
+
+Sends messages from the exchange `source` on to the exchange `destination`, if their routing key fits.
+
+## Channel.exchange_unbind
+
+```rust
+pub fn Channel.exchange_unbind(ch: Channel, destination: str, source: str, routing_key: str, arguments: Table = Table.new()) needs { Io } fails { Error }
+```
+
+Removes a binding with exactly these settings.
+
+## Channel.qos
+
+```rust
+pub fn Channel.qos(ch: Channel, prefetch_count: u16, global: bool = false) needs { Io } fails { Error }
+```
+
+Limits how many unacknowledged messages the server sends ahead. 0 means no limit.
+
+It counts for each consumer that is started on the channel afterwards. With `global`, it is one
+limit for all consumers of the channel together. A channel can have both.
+
+RabbitMQ is phasing `global` out. From 4.3 it counts for each consumer, without a word, unless the
+server's configuration has `deprecated_features.permit.global_qos = true`. Then a quorum queue
+refuses to be consumed on such a channel, and the server closes the whole connection.
+
+## Channel.consume
+
+```rust
+pub fn Channel.consume(ch: Channel, queue: str, options: ConsumeOptions = ConsumeOptions {}) -> Consumer from { ch } needs { Io } fails { Error }
+```
+
+Starts to receive the messages of a queue.
+
+Set a limit with [`Channel.qos`](https://infinitytmbots.github.io/amqp.blood/reference/channel.html#channel-qos) first: without one, the server sends everything it has.
+
+## Channel.next_event
+
+```rust
+pub fn Channel.next_event(ch: Channel, wait_ms: u64) -> Option<ChannelEvent> needs { Io } fails { Error }
+```
+
+Waits up to `wait_ms` for a message for any consumer of this channel, in the order they arrive.
+`.None` means there was none in that time.
+
+This lets one task serve many queues. Use either this or [`Consumer.next`](https://infinitytmbots.github.io/amqp.blood/reference/consumer.html#consumer-next) on a channel, not both.
+
+## Channel.cancel
+
+```rust
+pub fn Channel.cancel(ch: Channel, consumer_tag: str) needs { Io } fails { Error }
+```
+
+Stops a consumer, whose [`Consumer.next`](https://infinitytmbots.github.io/amqp.blood/reference/consumer.html#consumer-next) then returns `.None`. Messages it has already received can still be fetched and acknowledged.
+
+## Channel.get
+
+```rust
+pub fn Channel.get(ch: Channel, queue: str, no_ack: bool = false) -> Option<Delivery> needs { Io } fails { Error }
+```
+
+Takes one message from a queue, or `.None` if it is empty. To receive many, [`Channel.consume`](https://infinitytmbots.github.io/amqp.blood/reference/channel.html#channel-consume) is
+much faster.
+
+## Channel.ack
+
+```rust
+pub fn Channel.ack(ch: Channel, message: Delivery, multiple: bool = false) needs { Io } fails { Error }
+```
+
+Tells the server that a message is handled, so it can forget it. With `multiple`, this counts for
+all earlier messages of the channel too.
+
+Acknowledge each message once, on the channel it came from, and only if it was asked for without
+`no_ack`. The server closes the channel otherwise.
+
+## Channel.nack
+
+```rust
+pub fn Channel.nack(ch: Channel, message: Delivery, options: NackOptions = NackOptions {}) needs { Io } fails { Error }
+```
+
+Refuses a message, and maybe earlier ones.
+
+## Channel.reject
+
+```rust
+pub fn Channel.reject(ch: Channel, message: Delivery, requeue: bool = true) needs { Io } fails { Error }
+```
+
+Refuses one message. With `requeue`, the server delivers it again, maybe at once and to the same
+consumer. Without, it goes to the queue's dead-letter exchange, or is dropped.
+
+## Channel.publish
+
+```rust
+pub fn Channel.publish(ch: Channel, exchange: str, routing_key: str, body: [u8], properties: Properties = Properties {}, mandatory: bool = false) -> u64 needs { Io } fails { Error }
+```
+
+Sends a message to an exchange, which hands it to the queues whose bindings fit `routing_key`.
+
+The empty exchange name stands for the default exchange, which hands a message to the queue that
+is called like the routing key.
+
+Returns once the message has left. That says nothing about its arrival: for that, call
+[`Channel.confirm_select`](https://infinitytmbots.github.io/amqp.blood/reference/channel.html#channel-confirm-select) first, and [`Channel.wait_for_confirms`](https://infinitytmbots.github.io/amqp.blood/reference/channel.html#channel-wait-for-confirms) afterwards. Then the messages
+are numbered from 1, and this returns the number. Without confirms it returns 0.
+
+With `mandatory`, a message that no queue wants comes back: see [`Channel.take_returns`](https://infinitytmbots.github.io/amqp.blood/reference/channel.html#channel-take-returns).
+Otherwise the server drops it.
+
+While the server takes no messages, this waits, and fails with `Error.Blocked` when time runs
+out. A failure with `Error.Timeout` means that the message may still arrive.
+
+## Channel.confirm_select
+
+```rust
+pub fn Channel.confirm_select(ch: Channel) needs { Io } fails { Error }
+```
+
+Makes the server answer for every message published on this channel from now on.
+
+## Channel.wait_for_confirms
+
+```rust
+pub fn Channel.wait_for_confirms(ch: Channel) needs { Io } fails { Error }
+```
+
+Waits until the server has answered for every message published on this channel so far. It answers
+once a message is stored as safely as its queue and `delivery_mode` ask for.
+
+Requires [`Channel.confirm_select`](https://infinitytmbots.github.io/amqp.blood/reference/channel.html#channel-confirm-select). Reports each new refusal once with `Error.Nacked`.
+A refused publish may still have reached some queues. After a connection failure, check
+individual results and [`Channel.unconfirmed`](https://infinitytmbots.github.io/amqp.blood/reference/channel.html#channel-unconfirmed) before deciding what to retry.
+
+## Channel.wait_for_confirm
+
+```rust
+pub fn Channel.wait_for_confirm(ch: Channel, tag: u64) needs { Io } fails { Error }
+```
+
+Waits for one message by the positive number returned by [`Channel.publish`](https://infinitytmbots.github.io/amqp.blood/reference/channel.html#channel-publish) on this
+channel. Repeated waits preserve a refusal, including after a batch wait. The channel
+keeps the last 4096 reported refusals. Older results can fail with `Error.Argument`.
+
+## Channel.unconfirmed
+
+```rust
+pub fn Channel.unconfirmed(ch: Channel) -> Vec<u64>
+```
+
+The numbers of the messages that the server hasn't answered for. This also works after the channel
+or connection broke. Some may have arrived. Refusals are answers and are excluded.
+
+## Channel.take_returns
+
+```rust
+pub fn Channel.take_returns(ch: Channel) -> Vec<Return> needs { Io } fails { Error }
+```
+
+Takes the mandatory messages that came back so far because no queue wanted them.
+
+The server sends a message back before it confirms it. So after [`Channel.wait_for_confirms`](https://infinitytmbots.github.io/amqp.blood/reference/channel.html#channel-wait-for-confirms),
+this has all of them.
+
+## Channel.tx_select
+
+```rust
+pub fn Channel.tx_select(ch: Channel) needs { Io } fails { Error }
+```
+
+Makes publishing and acknowledging on this channel wait for [`Channel.tx_commit`](https://infinitytmbots.github.io/amqp.blood/reference/channel.html#channel-tx-commit). Confirms are
+much faster, and a channel can't have both.
+
+## Channel.tx_commit
+
+```rust
+pub fn Channel.tx_commit(ch: Channel) needs { Io } fails { Error }
+```
+
+Makes everything since the last commit count, and starts the next transaction.
+
+## Channel.tx_rollback
+
+```rust
+pub fn Channel.tx_rollback(ch: Channel) needs { Io } fails { Error }
+```
+
+Drops everything since the last commit, and starts the next transaction.
+
+## ChannelEvent
+
+```rust
+@derive(Eq, Show)
+pub enum ChannelEvent {
+    /// A message for one of the channel's consumers. Its `consumer_tag` tells for which.
+    Delivery(Delivery),
+    /// The server cancelled a consumer, for example because its queue was deleted.
+    Cancelled { consumer_tag: str },
+}
+```
+
+What [`Channel.next_event`](https://infinitytmbots.github.io/amqp.blood/reference/channel.html#channel-next-event) reports.
+
+## QueueDeclareOptions
+
+```rust
+@derive(Eq, Show)
+pub struct QueueDeclareOptions {
+    /// The queue survives a restart of the server. From RabbitMQ 4.3, one that doesn't has to be
+    /// `exclusive`.
+    pub durable: bool = true,
+    /// Only this connection can use the queue, and it is deleted with the connection.
+    pub exclusive: bool = false,
+    /// The queue is deleted once its last consumer is gone.
+    pub auto_delete: bool = false,
+    /// More settings, such as `x-queue-type`, `x-message-ttl` or `x-dead-letter-exchange`.
+    pub arguments: Table = Table.new(),
+}
+```
+
+Settings of a new queue.
+
+## QueueInfo
+
+```rust
+@derive(Eq, Show)
+pub struct QueueInfo {
+    /// Its name, which the server chose if you didn't.
+    pub name: str,
+    /// Messages that are ready to be delivered.
+    pub message_count: u32,
+    pub consumer_count: u32,
+}
+```
+
+A queue, as the server sees it.
+
+## QueueDeleteOptions
+
+```rust
+@derive(Copy, Eq, Show)
+pub struct QueueDeleteOptions {
+    /// Fail if the queue has consumers.
+    pub if_unused: bool = false,
+    /// Fail if the queue has messages.
+    pub if_empty: bool = false,
+}
+```
+
+## ExchangeDeclareOptions
+
+```rust
+@derive(Eq, Show)
+pub struct ExchangeDeclareOptions {
+    /// The exchange survives a restart of the server.
+    pub durable: bool = true,
+    /// The exchange is deleted once its last binding is gone.
+    pub auto_delete: bool = false,
+    /// Only other exchanges can publish to it.
+    pub internal: bool = false,
+    /// More settings, such as `alternate-exchange`.
+    pub arguments: Table = Table.new(),
+}
+```
+
+Settings of a new exchange.
+
+## ConsumeOptions
+
+```rust
+@derive(Eq, Show)
+pub struct ConsumeOptions {
+    /// Names the consumer. The server chooses if this is empty.
+    pub consumer_tag: str = "",
+    /// The server counts messages as handled once it has sent them, so they are lost if you fail.
+    pub no_ack: bool = false,
+    /// Fail if the queue has another consumer, and keep others away.
+    pub exclusive: bool = false,
+    /// More settings, such as `x-priority`.
+    pub arguments: Table = Table.new(),
+}
+```
+
+---
+
+Source: https://infinitytmbots.github.io/amqp.blood/reference/connection.html
+
+# Connection
+
+```rust
+pub struct Connection { priv core: std.sync.Shared<Core> }
+```
+
+A connection to a RabbitMQ server.
+
+One connection serves many [`Channel`](https://infinitytmbots.github.io/amqp.blood/reference/channel.html#channel)s, and many tasks. It works without a task of its own: the
+calls that wait for the server also keep the connection going. If your code can be busy for longer
+than the heartbeat without making any call, let another task [`Connection.run`](https://infinitytmbots.github.io/amqp.blood/reference/connection.html#connection-run) it.
+
+```rust
+let connection = amqp.Connection.connect("amqp://localhost")?
+defer connection.close()
+```
+
+## Connection.connect
+
+```rust
+pub fn Connection.connect(url: str) -> Connection needs { Io } fails { Error }
+```
+
+Connects to an address such as `amqp://user:password@host/vhost`. See [`Config.from_url`](https://infinitytmbots.github.io/amqp.blood/reference/other-types.html#config-from-url).
+
+## Connection.connect_with
+
+```rust
+pub fn Connection.connect_with(config: Config) -> Connection needs { Io } fails { Error }
+```
+
+Connects and logs in.
+
+## Connection.create_channel
+
+```rust
+pub fn Connection.create_channel(c: Connection) -> Channel needs { Io } fails { Error }
+```
+
+Opens a channel. Most of AMQP happens on channels. They are cheap, so use one for each task.
+
+## Connection.create_confirm_channel
+
+```rust
+pub fn Connection.create_confirm_channel(c: Connection) -> Channel needs { Io } fails { Error }
+```
+
+Opens a channel with publisher confirms already enabled. Each [`Channel.publish`](https://infinitytmbots.github.io/amqp.blood/reference/channel.html#channel-publish) on
+it returns a number that can be passed to [`Channel.wait_for_confirm`](https://infinitytmbots.github.io/amqp.blood/reference/channel.html#channel-wait-for-confirm).
+
+## Connection.is_open
+
+```rust
+pub fn Connection.is_open(c: Connection) -> bool
+```
+
+True until the connection is closed or lost.
+
+## Connection.blocked
+
+```rust
+pub fn Connection.blocked(c: Connection) -> Option<str>
+```
+
+Why the server takes no messages for now, or `.None` if it does. Consuming goes on meanwhile.
+
+## Connection.next_event
+
+```rust
+pub fn Connection.next_event(c: Connection, wait_ms: u64) -> Option<ConnectionEvent> needs { Io } fails { Error }
+```
+
+Waits for news about the connection, up to `wait_ms`. `.None` means there was none.
+
+It keeps the latest 16. Fails when the connection has ended.
+
+## Connection.run
+
+```rust
+pub fn Connection.run(c: Connection) needs { Io } fails { Error }
+```
+
+Keeps the connection going until it ends, so that other tasks can take their time between calls.
+
+```rust
+race {
+    connection.run()?,
+    handle_messages(channel)?,
+}
+```
+
+Returns when the connection is closed from this side or the task is cancelled, and fails when the
+connection is lost.
+
+## Connection.close
+
+```rust
+pub fn Connection.close(move c: Connection) needs { Io }
+```
+
+Closes the connection and all its channels. The server puts messages that weren't acknowledged
+back into their queues.
+
+## ConnectionEvent
+
+```rust
+@derive(Eq, Show)
+pub enum ConnectionEvent {
+    /// The server is short of memory or disk space, and takes no messages until `Unblocked`.
+    Blocked { reason: str },
+    Unblocked,
+}
+```
+
+News about a whole [`Connection`](https://infinitytmbots.github.io/amqp.blood/reference/connection.html#connection).
+
+---
+
+Source: https://infinitytmbots.github.io/amqp.blood/reference/consumer.html
+
+# Consumer
+
+```rust
+pub struct Consumer { priv channel: view Channel, priv tag: str, priv generation: u64 }
+```
+
+Receives the messages of one queue. Made by [`Channel.consume`](https://infinitytmbots.github.io/amqp.blood/reference/channel.html#channel-consume).
+
+## Consumer.tag
+
+```rust
+pub fn Consumer.tag(c: Consumer) -> str from {}
+```
+
+The name to [`Channel.cancel`](https://infinitytmbots.github.io/amqp.blood/reference/channel.html#channel-cancel) this consumer with.
+
+## Consumer.next
+
+```rust
+pub fn Consumer.next(c: Consumer) -> Option<Delivery> needs { Io } fails { Error }
+```
+
+Waits for the next message. `.None` means that you cancelled the consumer, and that there are no
+more messages. If the server cancels it, this fails with `Error.ConsumerCancelled` after the last
+message.
+
+Acknowledge each message with [`Channel.ack`](https://infinitytmbots.github.io/amqp.blood/reference/channel.html#channel-ack) once it is handled, or refuse it.
+
+## Consumer.next_timeout
+
+```rust
+pub fn Consumer.next_timeout(c: Consumer, wait_ms: u64) -> Option<Delivery> needs { Io } fails { Error }
+```
+
+Like [`Consumer.next`](https://infinitytmbots.github.io/amqp.blood/reference/consumer.html#consumer-next), but waits at most `wait_ms`. Then `.None` can also mean that nothing came:
+see [`Consumer.is_cancelled`](https://infinitytmbots.github.io/amqp.blood/reference/consumer.html#consumer-is-cancelled).
+
+## Consumer.is_cancelled
+
+```rust
+pub fn Consumer.is_cancelled(c: Consumer) -> bool
+```
+
+True once the consumer was cancelled and all its messages are fetched.
+
+## NackOptions
+
+```rust
+@derive(Copy, Eq, Show)
+pub struct NackOptions {
+    /// Refuse all earlier messages of the channel too.
+    pub multiple: bool = false,
+    /// Deliver it again, maybe at once and to the same consumer. Without this, it goes to the queue's
+    /// dead-letter exchange, or is dropped. From RabbitMQ 4.3, this doesn't count towards the delivery
+    /// limit of a quorum queue, but Channel.reject does.
+    pub requeue: bool = true,
+}
+```
+
+---
+
+Source: https://infinitytmbots.github.io/amqp.blood/reference/error.html
+
+# Error
+
+```rust
+@derive(Eq)
+pub enum Error {
+    /// The address or a setting is wrong. The text never quotes the address.
+    Config(str),
+    /// An argument the server would refuse or misread. Nothing was sent.
+    Argument(str),
+    /// The connection couldn't be opened, or broke.
+    Network { address: str, reason: str },
+    /// TLS refused the server, or the server refused TLS.
+    Tls { address: str, reason: str },
+    /// The server refused the login.
+    Auth(str),
+    /// The server sent something that isn't valid AMQP. The connection was closed.
+    Protocol(str),
+    /// The server closed the connection.
+    ConnectionClosed(CloseReason),
+    /// The server closed the channel, usually because of an earlier call on it. Open a new one.
+    ChannelClosed(CloseReason),
+    /// The server cancelled this consumer, by its tag: its queue was deleted or moved, or a message
+    /// waited too long for an acknowledgement. The channel goes on.
+    ConsumerCancelled(str),
+    /// Time ran out. A channel whose call was still unanswered is closed.
+    Timeout { doing: str },
+    /// The server takes no messages for now, and didn't change its mind in time. This one wasn't sent.
+    Blocked { reason: str },
+    /// The server refused these publish numbers. Some queues may already have accepted them.
+    Nacked(Vec<u64>),
+    /// The channel, or the whole connection, was already closed on this side.
+    Closed(str),
+    /// The task was cancelled while it waited.
+    Cancelled,
+}
+```
+
+Every failure in this package.
+
+After a failure of one channel, such as `Error.ChannelClosed`, the connection and its other
+channels go on. [`Error.is_connection_lost`](https://infinitytmbots.github.io/amqp.blood/reference/error.html#error-is-connection-lost) tells when the whole connection is gone.
+
+## Error.is_connection_lost
+
+```rust
+pub fn Error.is_connection_lost(e: Error) -> bool
+```
+
+True if the connection is gone, and with it all its channels.
+
+## Error.code
+
+```rust
+pub fn Error.code(e: Error) -> Option<u16>
+```
+
+The server's reply code, if it closed the channel or the connection.
+
+## Error.is_recoverable
+
+```rust
+pub fn Error.is_recoverable(e: Error) -> bool
+```
+
+True if starting over with a new connection may help: this one was lost, couldn't be opened or
+didn't answer in time, or the server cancelled a consumer.
+
+## CloseReason
+
+```rust
+@derive(Eq, Show)
+pub struct CloseReason {
+    /// AMQP's reply code, such as 404 if a queue doesn't exist, or 406 if it exists with other settings.
+    pub code: u16,
+    /// The server's explanation. It can contain names of queues and exchanges.
+    pub text: str,
+    /// The call that caused it, such as 50 and 10 for `queue_declare`. 0 if none did.
+    pub class_id: u16 = 0,
+    pub method_id: u16 = 0,
+}
+```
+
+Why the server closed a channel or a connection.
+
+---
+
+Source: https://infinitytmbots.github.io/amqp.blood/reference/fake.html
+
+# Fake
+
+```rust
+pub struct Fake { priv shared: std.sync.Shared<std.sync.Mutex<FakeState>> }
+```
+
+A small message broker in memory. It needs no network and no RabbitMQ.
+
+Your code gets real [`Connection`](https://infinitytmbots.github.io/amqp.blood/reference/connection.html#connection)s to it, so channels, consumers and confirms behave as they do in
+production. Queues, bindings, acknowledgements, prefetch limits and dead-lettering work, for
+`direct`, `fanout` and `topic` exchanges.
+
+```rust
+let fake = amqp.Fake.new()
+defer fake.close()
+let connection = fake.connect()?
+defer connection.close()
+```
+
+What it doesn't have: `headers` exchanges and transactions, which it refuses, and time limits,
+lengths, priorities and logins, which it ignores.
+
+## Fake.new
+
+```rust
+pub fn Fake.new() -> Fake
+```
+
+## Fake.connect
+
+```rust
+pub fn Fake.connect(f: Fake) -> Connection needs { Io } fails { Error }
+```
+
+Opens a connection. All connections of one fake see the same queues.
+
+## Fake.ready
+
+```rust
+pub fn Fake.ready(f: Fake, queue: str) -> Option<u64>
+```
+
+How many messages wait in a queue for a consumer, or `.None` if there is no such queue.
+
+## Fake.unacked
+
+```rust
+pub fn Fake.unacked(f: Fake, queue: str) -> Option<u64>
+```
+
+How many messages of a queue are delivered but not acknowledged, or `.None` if there is no such
+queue.
+
+## Fake.disconnect
+
+```rust
+pub fn Fake.disconnect(f: Fake)
+```
+
+Breaks all open connections, as a failing network does. New ones can be opened.
+
+## Fake.block
+
+```rust
+pub fn Fake.block(f: Fake, reason: str)
+```
+
+Makes the server take no messages, as RabbitMQ does when it is short of memory, until
+[`Fake.unblock`](https://infinitytmbots.github.io/amqp.blood/reference/fake.html#fake-unblock).
+
+## Fake.unblock
+
+```rust
+pub fn Fake.unblock(f: Fake)
+```
+
+## Fake.nack_next
+
+```rust
+pub fn Fake.nack_next(f: Fake, count: u64 = 1)
+```
+
+Refuses the next `count` messages on channels with confirms: see `Error.Nacked`.
+
+## Fake.close
+
+```rust
+pub fn Fake.close(move f: Fake)
+```
+
+Close all connections to it first.
+
+---
+
+Source: https://infinitytmbots.github.io/amqp.blood/reference/table.html
+
+# Table
+
+```rust
+@derive(Eq, Show)
+pub struct Table { priv fields: Vec<Field> }
+```
+
+An ordered list of named values: message headers, or the arguments of a queue.
+
+```rust
+let arguments = amqp.Table.new().with("x-queue-type", "quorum").with("x-delivery-limit", 5i32)
+```
+
+## Table.new
+
+```rust
+pub fn Table.new() -> Table
+```
+
+## Table.from_fields
+
+```rust
+pub fn Table.from_fields(move fields: Vec<Field>) -> Table
+```
+
+A table with these fields as they are, even if a name is there twice.
+
+## Table.len
+
+```rust
+pub fn Table.len(t: Table) -> u64
+```
+
+## Table.is_empty
+
+```rust
+pub fn Table.is_empty(t: Table) -> bool
+```
+
+## Table.fields
+
+```rust
+pub fn Table.fields(t: Table) -> [Field]
+```
+
+The fields in order.
+
+## Table.with
+
+```rust
+pub fn Table.with<T: ToValue>(move t: Table, name: view str, value: T) -> Table from {}
+```
+
+Sets `name` and returns the table, so calls can be chained.
+
+## Table.insert
+
+```rust
+pub fn Table.insert<T: ToValue>(mut t: Table, name: view str, value: T)
+```
+
+Sets `name`, replacing its value in place or adding it at the end.
+
+## Table.remove
+
+```rust
+pub fn Table.remove(mut t: Table, name: str) -> Option<Value>
+```
+
+Takes `name` out, if it is there.
+
+## Table.get_view
+
+```rust
+pub fn Table.get_view(t: Table, name: str) -> Option<view Value> from { t }
+```
+
+The value of `name`. If a server sent it twice, this is the first.
+
+## Table.contains
+
+```rust
+pub fn Table.contains(t: Table, name: str) -> bool
+```
+
+## Decimal
+
+```rust
+@derive(Copy, Eq, Show)
+pub struct Decimal {
+    pub scale: u8,
+    pub value: i32,
+}
+```
+
+`value` divided by ten, `scale` times.
+
+## Field
+
+```rust
+@derive(Eq, Show)
+pub struct Field {
+    /// At most 255 bytes.
+    pub name: str,
+    pub value: Value,
+}
+```
+
+One named value of a [`Table`](https://infinitytmbots.github.io/amqp.blood/reference/table.html#table).
+
+## ToValue
+
+```rust
+pub trait ToValue {
+    fn to_value(x: Self) -> Value from {};
+}
+```
+
+Types that can be a [`Value`](https://infinitytmbots.github.io/amqp.blood/reference/value.html#value).
+
+---
+
+Source: https://infinitytmbots.github.io/amqp.blood/reference/value.html
+
+# Value
+
+```rust
+@derive(Eq, Show)
+pub enum Value {
+    Null,
+    Bool(bool),
+    I8(i8),
+    U8(u8),
+    I16(i16),
+    U16(u16),
+    I32(i32),
+    U32(u32),
+    I64(i64),
+    F32(f32),
+    F64(f64),
+    Decimal(Decimal),
+    Str(str),
+    /// Bytes, or text from the server that isn't valid UTF-8.
+    Bytes(Vec<u8>),
+    /// Seconds since 1970.
+    Timestamp(u64),
+    Array(Vec<Value>),
+    Table(Table),
+}
+```
+
+One value in a [`Table`](https://infinitytmbots.github.io/amqp.blood/reference/table.html#table), such as a message header.
+
+These are the types RabbitMQ knows. Two values are equal when their types and contents match, so
+`1` as an `I32` isn't equal to `1` as an `I64`.
+
+## Value.as_str
+
+```rust
+pub fn Value.as_str(v: Value) -> Option<str>
+```
+
+The text of a `Str`.
+
+## Value.as_bool
+
+```rust
+pub fn Value.as_bool(v: Value) -> Option<bool>
+```
+
+## Value.as_i64
+
+```rust
+pub fn Value.as_i64(v: Value) -> Option<i64>
+```
+
+Any whole number. RabbitMQ and other clients pick the size themselves, so don't rely on one.
+
+---
+
+Source: https://infinitytmbots.github.io/amqp.blood/reference/other-types.html
+
+# Other types
+
+## Config.from_url
+
+```rust
+pub fn Config.from_url(url: str) -> Config from {} fails { Error }
+```
+
+Reads `amqp://user:password@host:port/vhost?option=value`, or `amqps://` for TLS.
+
+Every part after `//` is optional. Reserved characters must be percent-encoded, so the virtual
+host `/` is `%2F`. The options are RabbitMQ's: `heartbeat`, `connection_timeout`, `channel_max` and
+`cacertfile`, and also `frame_max`. Unknown ones are refused.
+
+## Config.validate
+
+```rust
+pub fn Config.validate(c: Config) fails { Error }
+```
+
+Checks the settings. [`Connection.connect_with`](https://infinitytmbots.github.io/amqp.blood/reference/connection.html#connection-connect-with) does this for you.
+
+## Config
+
+```rust
+@derive(Eq)
+pub struct Config {
+    /// A host name, or an IPv4 or IPv6 address without brackets.
+    pub host: str = "localhost",
+    pub port: u16 = 5672,
+    pub username: str = "guest",
+    pub password: str = "guest",
+    /// The virtual host.
+    pub vhost: str = "/",
+    /// Encrypt the connection. Without it, the password and all messages travel as plain text.
+    pub tls: bool = false,
+    /// PEM file with the certificate authorities to trust instead of the system's.
+    pub tls_ca_file: str = "",
+    /// Seconds between signs of life. A server that is silent for twice as long counts as gone. The
+    /// server may ask for less. 0 turns this off.
+    pub heartbeat: u16 = 60,
+    /// The largest frame to send and accept, in bytes, from 8192. The server may ask for less. Longer
+    /// messages take several frames.
+    pub frame_max: u32 = 131_072,
+    /// How many channels may be open at once. The server may ask for less.
+    pub channel_max: u16 = 2047,
+    /// Limit for connecting, with TLS and login.
+    pub connection_timeout_ms: u64 = 30_000,
+    /// Limit for each call that waits for the server. 0 means none.
+    pub timeout_ms: u64 = 30_000,
+    /// The largest message to accept, in bytes. A larger one ends the connection.
+    pub max_message_size: u64 = 134_217_728,
+    /// Shown in RabbitMQ's list of connections and in its logs.
+    pub connection_name: str = "",
+}
+```
+
+Everything a [`Connection`](https://infinitytmbots.github.io/amqp.blood/reference/connection.html#connection) can be told. Every field has a default.
+
+---
+
+Source: https://infinitytmbots.github.io/amqp.blood/reference/package.html
+
+# Package
+
+## Io
+
+```rust
+pub bundle Io = {
+    std.sys.Net,
+    std.sys.Dns,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.TlsRoots,
+    std.sys.Fs,
+}
+```
+
+Everything a call to a server may use. Write `needs { amqp.Io }` on functions that make calls.
+
+`std.sys.Host` provides all of it.
+
+## DeliveryMode
+
+```rust
+@derive(Copy, Eq, Show)
+pub enum DeliveryMode {
+    /// Kept in memory where possible, and lost in a restart.
+    Transient,
+    /// Written to disk, if the queue is durable.
+    Persistent,
+}
+```
+
+Whether a message survives a restart of the server.
+
+## Properties
+
+```rust
+@derive(Eq, Show)
+pub struct Properties {
+    /// Such as `application/json`.
+    pub content_type: Option<str> = .None,
+    /// Such as `gzip`. Nothing is compressed for you.
+    pub content_encoding: Option<str> = .None,
+    pub headers: Table = Table.new(),
+    pub delivery_mode: Option<DeliveryMode> = .None,
+    /// Only counts in a queue declared with `x-max-priority`.
+    pub priority: Option<u8> = .None,
+    /// Tells which request a reply belongs to.
+    pub correlation_id: Option<str> = .None,
+    /// The queue to answer to.
+    pub reply_to: Option<str> = .None,
+    /// How long the message may wait in a queue: milliseconds, as text.
+    pub expiration: Option<str> = .None,
+    pub message_id: Option<str> = .None,
+    /// Seconds since 1970.
+    pub timestamp: Option<u64> = .None,
+    /// What kind of message this is, in your own terms.
+    pub kind: Option<str> = .None,
+    /// RabbitMQ refuses the message if this isn't the name you logged in with.
+    pub user_id: Option<str> = .None,
+    pub app_id: Option<str> = .None,
+}
+```
+
+What travels with a message besides its body. All of it is optional.
+
+## Delivery
+
+```rust
+@derive(Eq)
+pub struct Delivery {
+    /// The consumer it is for. Empty for a message from Channel.get.
+    pub consumer_tag: str,
+    /// The message's number on its channel.
+    pub delivery_tag: u64,
+    /// True if it was delivered before, so it may have been handled already.
+    pub redelivered: bool,
+    /// Where it was published. Empty for the default exchange.
+    pub exchange: str,
+    pub routing_key: str,
+    pub properties: Properties,
+    pub body: Vec<u8>,
+    /// How many messages are left in the queue. Only Channel.get knows.
+    pub message_count: Option<u32> = .None,
+    /// Which channel it came from. No other can acknowledge it.
+    pub channel_id: u64 = 0,
+}
+```
+
+A message from a queue.
+
+Names and text that aren't valid UTF-8 have the bad parts replaced with U+FFFD.
+
+## Return
+
+```rust
+@derive(Eq)
+pub struct Return {
+    /// 312 if there was no queue to route it to.
+    pub code: u16,
+    pub text: str,
+    pub exchange: str,
+    pub routing_key: str,
+    pub properties: Properties,
+    pub body: Vec<u8>,
+}
+```
+
+A mandatory message that no queue wanted.
+
+## Recovery
+
+```rust
+@derive(Copy, Eq, Show)
+pub struct Recovery {
+    /// The first wait. Each one after it is twice as long, give or take a fifth, so that not all
+    /// clients of a restarted server come back at once.
+    pub initial_delay_ms: u64 = 100,
+    /// The longest wait. A connection that held for longer than this starts over with the shortest one.
+    pub max_delay_ms: u64 = 30_000,
+    /// How many times in a row to try again before giving up. `.None` means forever.
+    pub max_retries: Option<u64> = .None,
+}
+```
+
+How long [`with_recovery`](https://infinitytmbots.github.io/amqp.blood/reference/package.html#with-recovery) waits before it connects again.
+
+## with_recovery
+
+```rust
+pub fn with_recovery<T>(config: Config, recovery: Recovery, on_retry: |Error, u64| -> () from { on_retry }, session: |Connection| -> Result<T, Error> from { session } fails E) -> T needs { Io } fails { Error, E }
+```
+
+Connects, runs `session` with the connection, and does both again when the connection is lost.
+
+`session` declares, binds and consumes everything it needs, and works until it is done or a call
+fails. After a failure nothing is left of its channels and consumers, so it simply starts from the
+top. The server delivers messages again that weren't acknowledged.
+
+```rust
+amqp.with_recovery(config, amqp.Recovery {}, { why, delay_ms => note(why, delay_ms) }) { connection => try work(connection) }?
+```
+
+`on_retry` hears why the connection was lost or couldn't be opened, and after how many
+milliseconds the next attempt starts. Returns what `session` returns with `.Ok`. Fails with errors
+that a new connection can't repair, such as a wrong password or a mistake on a channel: see
+[`Error.is_recoverable`](https://infinitytmbots.github.io/amqp.blood/reference/error.html#error-is-recoverable).

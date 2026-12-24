@@ -1,0 +1,257 @@
+/// Broken connections, on a real server behind a proxy that breaks them. Like `live_tests.blood`,
+/// these need `AMQP_TEST_URL`, without TLS.
+namespace amqp.tests
+
+/// Settings that lead through the proxy, or `.None` when no server is configured.
+priv fn through(p: Proxy, base: amqp.Config) -> amqp.Config { amqp.Config { port: p.port, host: "127.0.0.1", ..base.clone() } }
+
+priv fn base_config() -> Option<amqp.Config> needs { std.sys.Env } fails { amqp.Error } {
+    let .Some(url) = std.sys.Env.var("AMQP_TEST_URL") else { return .None }
+    let c = amqp.Config.from_url(url)?
+    if c.tls { return .None }
+    .Some(c)
+}
+
+/// A durable queue that survives its connection, empty.
+fn fresh_queue(ch: amqp.Channel, name: str) needs { amqp.Io } fails { amqp.Error } {
+    let _ = ch.queue_delete(name)?
+    let _ = ch.queue_declare(name)?
+}
+
+fn drop_queue(config: amqp.Config, name: str) needs { amqp.Io } fails { amqp.Error } {
+    let connection = amqp.Connection.connect_with(config)?
+    defer connection.close()
+    let ch = connection.create_channel()?
+    defer ch.close()
+    let _ = ch.queue_delete(name)?
+}
+
+fn expect(ok: bool, what: str) fails { amqp.Error } {
+    if !ok { fail .Argument(dbg("expected that $what")) }
+}
+
+fn cut_while_unacknowledged(p: Proxy, base: amqp.Config) needs { amqp.Io } fails { amqp.Error } {
+    defer p.set(STOP)
+    let q = "blood_amqp_unacked"
+    let connection = amqp.Connection.connect_with(through(p, base))?
+    defer connection.close()
+    let ch = connection.create_channel()?
+    defer ch.close()
+    fresh_queue(ch, q)?
+    ch.confirm_select()?
+    for i in 0..3u64 { let _ = ch.publish("", q, "$i")? }
+    ch.wait_for_confirms()?
+    let consumer = ch.consume(q)?
+    let .Some(first) = consumer.next()? else { fail .Argument("no message") }
+    let .Some(second) = consumer.next()? else { fail .Argument("no message") }
+    ch.ack(first)?
+    // Makes sure that the acknowledgement has arrived.
+    let _ = ch.queue_declare_passive(q)?
+
+    p.set(CUT)
+    // The third message is here already, so it may still be handed out before the loss is noticed.
+    let _ = try consumer.next_timeout(5000)
+    let next = try consumer.next_timeout(5000)
+    expect(next is .Err(e) && e.is_connection_lost() && e.is_recoverable(), "a lost connection is an error, not $next")?
+    expect((try ch.ack(second)) is .Err(.Network { .. }), "acknowledging fails with the same error")?
+    expect((try ch.queue_declare("")) is .Err(.Network { .. }) && !ch.is_open() && !connection.is_open(), "everything on it is closed")?
+    expect(refuses_channels(connection), "no new channels open")?
+
+    let direct = amqp.Connection.connect_with(base)?
+    defer direct.close()
+    let other = direct.create_channel()?
+    defer other.close()
+    let again = other.consume(q)?
+    for wanted in ["1", "2"] {
+        let .Some(d) = again.next_timeout(10_000)? else { fail .Argument("message $wanted didn't come again") }
+        expect(text_of(d) == wanted && d.redelivered, "message $wanted comes again, not ${text_of(d)}")?
+        other.ack(d)?
+    }
+    let _ = other.queue_delete(q)?
+}
+
+/// True if opening a channel fails because the connection is lost.
+fn refuses_channels(c: amqp.Connection) -> bool needs { amqp.Io } {
+    match move (try c.create_channel()) {
+        .Ok(ch) => {
+            ch.close()
+            false
+        },
+        .Err(e) => e.is_connection_lost(),
+    }
+}
+
+test "live: messages come again if the connection breaks before they are acknowledged" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let .Some(base) = base_config()? else { return }
+        let p = new_proxy(base.port)?
+        defer close_proxy(move p)
+        let _ = all { cut_while_unacknowledged(p, base)?, run_proxy(p) }
+    }
+}
+
+fn cut_while_unconfirmed(p: Proxy, base: amqp.Config) needs { amqp.Io } fails { amqp.Error } {
+    defer p.set(STOP)
+    let q = "blood_amqp_unconfirmed"
+    let connection = amqp.Connection.connect_with(through(p, base))?
+    defer connection.close()
+    let ch = connection.create_channel()?
+    defer ch.close()
+    fresh_queue(ch, q)?
+    ch.confirm_select()?
+    for i in 1..=5u64 { expect(ch.publish("", q, "$i")? == i, "messages are numbered")? }
+    ch.wait_for_confirms()?
+    p.set(DEAF)
+    for i in 6..=10u64 { expect(ch.publish("", q, "$i")? == i, "messages are numbered")? }
+    // The server has the messages, but its answers don't get through.
+    std.sys.Clock.sleep(std.time.millis(300))
+    p.set(CUT)
+    let lost = try ch.wait_for_confirms()
+    expect(lost is .Err(e) && e.is_connection_lost(), "waiting for confirms fails, not $lost")?
+    expect(ch.unconfirmed() == [6, 7, 8, 9, 10], "the open messages are known, not ${ch.unconfirmed()}")?
+    expect((try ch.wait_for_confirm(3)) is .Ok(_) && (try ch.wait_for_confirm(7)) is .Err(_), "each message is known by itself")?
+
+    // Publishing the open ones again loses nothing, but some are there twice.
+    let direct = amqp.Connection.connect_with(base)?
+    defer direct.close()
+    let again = direct.create_channel()?
+    defer again.close()
+    again.confirm_select()?
+    for i in ch.unconfirmed() { let _ = again.publish("", q, "$i")? }
+    again.wait_for_confirms()?
+    let seen: Set<str> = Set.new()
+    while again.get(q, true)? is .Some(d) { let _ = seen.insert(text_of(d)) }
+    expect(seen.len() == 10, "all ten messages arrived, not ${seen.len()}")?
+    let _ = again.queue_delete(q)?
+}
+
+test "live: what isn't confirmed is known after the connection breaks" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let .Some(base) = base_config()? else { return }
+        let p = new_proxy(base.port)?
+        defer close_proxy(move p)
+        let _ = all { cut_while_unconfirmed(p, base)?, run_proxy(p) }
+    }
+}
+
+fn notice_silence(p: Proxy, base: amqp.Config) needs { amqp.Io } fails { amqp.Error } {
+    defer p.set(STOP)
+    let connection = amqp.Connection.connect_with(amqp.Config { heartbeat: 1, ..through(p, base) })?
+    defer connection.close()
+    let ch = connection.create_channel()?
+    defer ch.close()
+    let consumer = ch.consume(temporary(ch)?)?
+    // Heartbeats keep an idle connection open.
+    expect(consumer.next_timeout(3500)? == .None && connection.is_open(), "an idle connection stays open")?
+    p.set(DEAF)
+    let from = std.sys.Clock.now()
+    let next = try consumer.next()
+    let took_ms = (std.sys.Clock.now() - from) / 1_000_000
+    expect(next is .Err(.Network { reason, .. }) && reason.contains("silent"), "silence counts as a lost connection, not $next")?
+    expect(took_ms > 900 && took_ms < 4000, "it takes about two heartbeats, not $took_ms ms")?
+}
+
+test "live: a silent server is noticed" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let .Some(base) = base_config()? else { return }
+        let p = new_proxy(base.port)?
+        defer close_proxy(move p)
+        let _ = all { notice_silence(p, base)?, run_proxy(p) }
+    }
+}
+
+fn give_up_waiting(p: Proxy, base: amqp.Config) needs { amqp.Io } fails { amqp.Error } {
+    defer p.set(STOP)
+    let connection = amqp.Connection.connect_with(amqp.Config { timeout_ms: 300, ..through(p, base) })?
+    defer connection.close()
+    let ch = connection.create_channel()?
+    defer ch.close()
+    let other = connection.create_channel()?
+    defer other.close()
+    p.set(DEAF)
+    expect((try ch.queue_declare("", amqp.QueueDeclareOptions { exclusive: true, durable: false })) is .Err(.Timeout { .. }), "a call has a time limit")?
+    p.set(PASS)
+    // The late answer must not reach the next call.
+    expect((try ch.queue_declare("")) is .Err(.Closed(_)) && !ch.is_open(), "the channel can't be used any more")?
+    expect(other.queue_declare("", amqp.QueueDeclareOptions { exclusive: true, durable: false })?.name.starts_with("amq."), "other channels go on")?
+}
+
+test "live: a call that takes too long closes its channel only" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let .Some(base) = base_config()? else { return }
+        let p = new_proxy(base.port)?
+        defer close_proxy(move p)
+        let _ = all { give_up_waiting(p, base)?, run_proxy(p) }
+    }
+}
+
+/// Counts to 5 with a message each, and breaks the connection after each one.
+fn count_once(connection: amqp.Connection, p: Proxy, q: str, mut seen: Vec<str>) needs { amqp.Io } fails { amqp.Error } {
+    let ch = connection.create_channel()?
+    defer ch.close()
+    let _ = ch.queue_declare(q)?
+    let consumer = ch.consume(q)?
+    if seen.is_empty() { for i in 0..5u64 { let _ = ch.publish("", q, "$i")? } }
+    while seen.len() < 5 {
+        let .Some(d) = consumer.next()? else { return }
+        ch.ack(d)?
+        // A message only counts once the server knows about it. Until then it may come again.
+        let _ = ch.queue_declare_passive(q)?
+        seen.push(text_of(d))
+        if seen.len() % 2 == 1 { p.set(CUT) }
+    }
+}
+
+fn recover_often(p: Proxy, base: amqp.Config) needs { amqp.Io } fails { amqp.Error } {
+    defer p.set(STOP)
+    let q = "blood_amqp_recovery"
+    drop_queue(base, q)?
+    let seen: Vec<str> = []
+    let retries: u64 = 0
+    let recovery = amqp.Recovery { initial_delay_ms: 20, max_delay_ms: 200, max_retries: .Some(20) }
+    amqp.with_recovery(through(p, base), recovery, { why, _ms =>
+        retries += 1
+        if !why.is_recoverable() { retries += 1000 }
+        // Two attempts to connect fail before the network is back.
+        if retries % 3 == 0 { p.set(PASS) }
+    }) { connection => try count_once(connection, p, q, mut seen) }?
+    expect(seen == ["0", "1", "2", "3", "4"], "each message is handled, not $seen")?
+    expect(retries >= 6 && retries < 1000, "it connects again after each failure, not $retries times")?
+    drop_queue(base, q)?
+}
+
+test "live: recovery connects again and sets everything up again" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let .Some(base) = base_config()? else { return }
+        let p = new_proxy(base.port)?
+        defer close_proxy(move p)
+        let _ = all { recover_often(p, base)?, run_proxy(p) }
+    }
+}
+
+fn be_slow(connection: amqp.Connection) needs { amqp.Io } fails { amqp.Error } {
+    let ch = connection.create_channel()?
+    defer ch.close()
+    let q = temporary(ch)?
+    // Longer than the server waits for a heartbeat.
+    std.sys.Clock.sleep(std.time.millis(4500))
+    let _ = ch.publish("", q, "still here")?
+    let consumer = ch.consume(q)?
+    expect(consumer.next()? is .Some(_), "the connection still works")?
+}
+
+test "live: a task that runs the connection keeps it open during slow work" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let .Some(base) = base_config()? else { return }
+        let connection = amqp.Connection.connect_with(amqp.Config { heartbeat: 1, ..base.clone() })?
+        defer connection.close()
+        race { connection.run()?, be_slow(connection)? }
+        assert connection.is_open()
+
+        // Without one, the server hangs up, and the error says why.
+        let alone = amqp.Connection.connect_with(amqp.Config { heartbeat: 1, ..base.clone() })?
+        defer alone.close()
+        let failed = try be_slow(alone)
+        assert failed is .Err(.Network { reason, .. }) && reason.contains("Connection.run")
+    }
+}

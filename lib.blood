@@ -1,0 +1,29 @@
+/// A RabbitMQ client that speaks AMQP 0-9-1.
+///
+/// Blood is pre-alpha, and its cryptography and TLS are unaudited, so this package isn't for
+/// production yet.
+///
+/// - [[Connection]] connects and logs in.
+/// - [[Channel]] declares queues and exchanges, publishes and consumes.
+/// - [[Consumer]] receives the messages of one queue.
+/// - [[with_recovery]] connects again after a failure.
+/// - [[Fake]] stands in for a server, to test code that uses this package.
+///
+/// The parts that understand AMQP do no I/O, so they can be tested without a server.
+namespace amqp
+
+/// Everything a call to a server may use. Write `needs { amqp.Io }` on functions that make calls.
+///
+/// `std.sys.Host` provides all of it.
+pub bundle Io = {
+    std.sys.Net,
+    std.sys.Dns,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.TlsRoots,
+    std.sys.Fs,
+}
+
+/// This package's version, as servers see it.
+priv const VERSION: str = "0.1.0"

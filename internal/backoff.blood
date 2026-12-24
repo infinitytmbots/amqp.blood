@@ -1,0 +1,20 @@
+/// The waits between attempts to connect.
+namespace amqp.internal.backoff
+
+/// How long to wait after `tries` failures in a row. Fails with `why` if there is no point.
+pub fn next_delay(recovery: amqp.Recovery, tries: u64, why: amqp.Error) -> u64 needs { std.sys.Random } fails { amqp.Error } {
+    if !why.is_recoverable() || (if recovery.max_retries is .Some(most) { tries >= most } else { false }) { fail why.clone() }
+    let base = std.num.min(std.u64.saturating_mul(recovery.initial_delay_ms, 1u64 << std.num.min(tries, 40)), recovery.max_delay_ms)
+    let spread = base / 5
+    let dice = std.sys.Random.bytes(8) catch { std.os.Errno { .. } => return base }
+    if dice.len() < 8 { return base }
+    std.num.min(base - spread + std.bytes.load_u64_le(dice, 0) % (2 * spread + 1), recovery.max_delay_ms)
+}
+
+/// Waits, unless the task is cancelled.
+pub fn rest(delay_ms: u64) fails { amqp.Error } {
+    let never = std.sync.WaitFlag.new()
+    let _ = never.wait_cancel(.Some(delay_ms.saturating_mul(1_000_000)))
+    never.close()
+    if std.tasks.scope_cancelled() { fail .Cancelled }
+}

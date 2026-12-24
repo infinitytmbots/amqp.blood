@@ -1,0 +1,249 @@
+/// Everything that happens on one channel.
+namespace amqp
+
+/// A channel of a [[Connection]]: the place to declare, publish and consume.
+///
+/// The server closes a channel when a call on it goes wrong, for example when a queue doesn't exist.
+/// The call fails with [[Error.ChannelClosed]], and so does every later one. Then open a new channel:
+/// the connection and its other channels go on.
+///
+/// Tasks can share a channel, but one for each is simpler and faster.
+pub struct Channel {
+    priv core: std.sync.Shared<Core>,
+    priv id: u64,
+    /// Tells it from earlier channels with the same number.
+    priv serial: u64,
+}
+
+/// What [[Channel.next_event]] reports.
+@derive(Eq, Show)
+pub enum ChannelEvent {
+    /// A message for one of the channel's consumers. Its `consumer_tag` tells for which.
+    Delivery(Delivery),
+    /// The server cancelled a consumer, for example because its queue was deleted.
+    Cancelled { consumer_tag: str },
+}
+
+/// Settings of a new queue.
+@derive(Eq, Show)
+pub struct QueueDeclareOptions {
+    /// The queue survives a restart of the server. From RabbitMQ 4.3, one that doesn't has to be
+    /// `exclusive`.
+    pub durable: bool = true,
+    /// Only this connection can use the queue, and it is deleted with the connection.
+    pub exclusive: bool = false,
+    /// The queue is deleted once its last consumer is gone.
+    pub auto_delete: bool = false,
+    /// More settings, such as `x-queue-type`, `x-message-ttl` or `x-dead-letter-exchange`.
+    pub arguments: Table = Table.new(),
+}
+
+/// A queue, as the server sees it.
+@derive(Eq, Show)
+pub struct QueueInfo {
+    /// Its name, which the server chose if you didn't.
+    pub name: str,
+    /// Messages that are ready to be delivered.
+    pub message_count: u32,
+    pub consumer_count: u32,
+}
+
+@derive(Copy, Eq, Show)
+pub struct QueueDeleteOptions {
+    /// Fail if the queue has consumers.
+    pub if_unused: bool = false,
+    /// Fail if the queue has messages.
+    pub if_empty: bool = false,
+}
+
+/// Settings of a new exchange.
+@derive(Eq, Show)
+pub struct ExchangeDeclareOptions {
+    /// The exchange survives a restart of the server.
+    pub durable: bool = true,
+    /// The exchange is deleted once its last binding is gone.
+    pub auto_delete: bool = false,
+    /// Only other exchanges can publish to it.
+    pub internal: bool = false,
+    /// More settings, such as `alternate-exchange`.
+    pub arguments: Table = Table.new(),
+}
+
+@derive(Eq, Show)
+pub struct ConsumeOptions {
+    /// Names the consumer. The server chooses if this is empty.
+    pub consumer_tag: str = "",
+    /// The server counts messages as handled once it has sent them, so they are lost if you fail.
+    pub no_ack: bool = false,
+    /// Fail if the queue has another consumer, and keep others away.
+    pub exclusive: bool = false,
+    /// More settings, such as `x-priority`.
+    pub arguments: Table = Table.new(),
+}
+
+// ---- Calls ----
+
+/// Makes a call that the server answers. `doing` completes "timed out ..".
+priv fn channel_ask(ch: Channel, m: internal.wire.Method, doing: str) -> internal.session.Call needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    let answer: Result<internal.session.Call, Error> = ch.core.with { core => try ask(core, ch.id, ch.serial, m, doing) }
+    match move answer {
+        .Ok(call) => call,
+        .Err(e) => fail e,
+    }
+}
+
+priv fn ask(core: Core, id: u64, serial: u64, m: internal.wire.Method, doing: str) -> internal.session.Call needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    let deadline = core_deadline(core)
+    loop {
+        let (asked, after) = core.state.with { mut s =>
+            let asked = try s.session.ask(id, serial, m)
+            flush_or_give_up(mut s)
+            (asked, news(mut s))
+        }
+        core_tell(core, move after)
+        match move asked {
+            .Ok(true) => break,
+            .Ok(false) => { if !core_wait(core, .Turn { id, serial }, deadline)? { fail .Timeout { doing: doing.clone() } } },
+            .Err(e) => fail e.clone(),
+        }
+    }
+    loop {
+        let (answer, after) = core.state.with { mut s => (try s.session.take_answer(id, serial), news(mut s)) }
+        core_tell(core, move after)
+        match move answer {
+            .Ok(.Some(call)) => return call,
+            .Ok(.None) => (),
+            .Err(e) => fail e.clone(),
+        }
+        let waited = try core_wait(core, .Answer { id, serial }, deadline)
+        let failed: Option<Error> = match move waited {
+            .Ok(true) => .None,
+            .Ok(false) => .Some(.Timeout { doing: doing.clone() }),
+            .Err(e) => .Some(e.clone()),
+        }
+        if failed is .Some(e) {
+            // The answer may still come. Nobody could tell it from the one to the next call.
+            let _ = shut(core, id, serial, .Closed("the channel is closed, because an earlier call on it wasn't answered in time"))
+            fail e.clone()
+        }
+    }
+}
+
+/// Like [[channel_ask]], for the calls that are answered with a method.
+priv fn channel_call(ch: Channel, m: internal.wire.Method, doing: str) -> internal.wire.Method needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    match move channel_ask(ch, m, doing)? {
+        .Answered(answer) => answer,
+        _ => fail .Protocol("a message instead of an answer"),
+    }
+}
+
+/// Starts to close the channel. True if the server has yet to agree.
+priv fn shut(core: Core, id: u64, serial: u64, why: Error) -> bool needs { std.sys.Net, std.sys.Clock } {
+    let (waits, after) = core.state.with { mut s =>
+        let waits = s.session.close_channel(id, serial, why)
+        flush_or_give_up(mut s)
+        (waits, news(mut s))
+    }
+    core_tell(core, move after)
+    waits
+}
+
+/// Closes the channel. The server puts messages that weren't acknowledged back into their queues.
+pub fn Channel.close(move ch: Channel) needs { Io } {
+    let Channel { core: shared, id, serial } = move ch
+    shared.with { core => leave_channel(core, id, serial) }
+    release_core(move shared)
+}
+
+priv fn leave_channel(core: Core, id: u64, serial: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    if shut(core, id, serial, .Closed("the channel is closed")) {
+        let _ = core_wait(core, .Shut { id }, std.num.min(core_deadline(core), std.sys.Clock.now() + CLOSE_NS)) ?? false
+    }
+    core_tell(core, move core.state.with({ mut s => s.session.free_channel(id, serial); news(mut s) }))
+}
+
+/// True until the channel or its connection is closed or lost.
+pub fn Channel.is_open(ch: Channel) -> bool { ch.core.with { core => is_usable(core, ch.id, ch.serial) } }
+
+priv fn is_usable(core: Core, id: u64, serial: u64) -> bool { core.state.with { mut s => (try s.session.check(id, serial)) is .Ok(_) } }
+
+// ---- Queues ----
+
+/// Creates a queue, unless it is there already. An existing one must have the same settings.
+///
+/// With an empty name, the server chooses one: see [[QueueInfo.name]].
+pub fn Channel.queue_declare(ch: Channel, queue: str, options: QueueDeclareOptions = QueueDeclareOptions {}) -> QueueInfo needs { Io } fails { Error } {
+    let QueueDeclareOptions { durable, exclusive, auto_delete, arguments } = options.clone()
+    ch.declare_queue(.QueueDeclare { queue: queue.clone(), passive: false, durable, exclusive, auto_delete, arguments })?
+}
+
+/// Looks at a queue. If it doesn't exist, this fails and the server closes the channel.
+pub fn Channel.queue_declare_passive(ch: Channel, queue: str) -> QueueInfo needs { Io } fails { Error } {
+    ch.declare_queue(.QueueDeclare { queue: queue.clone(), passive: true, durable: false, exclusive: false, auto_delete: false, arguments: Table.new() })?
+}
+
+priv fn Channel.declare_queue(ch: Channel, m: internal.wire.Method) -> QueueInfo needs { Io } fails { Error } {
+    match move channel_call(ch, m, "declaring a queue")? {
+        .QueueDeclareOk { queue, message_count, consumer_count } => QueueInfo { name: queue, message_count, consumer_count },
+        _ => fail .Protocol("the wrong answer"),
+    }
+}
+
+/// Sends messages from an exchange to a queue, if their routing key fits.
+pub fn Channel.queue_bind(ch: Channel, queue: str, exchange: str, routing_key: str, arguments: Table = Table.new()) needs { Io } fails { Error } {
+    let _ = channel_call(ch, .QueueBind { queue: queue.clone(), exchange: exchange.clone(), routing_key: routing_key.clone(), arguments: arguments.clone() }, "binding a queue")?
+}
+
+/// Removes a binding with exactly these settings.
+pub fn Channel.queue_unbind(ch: Channel, queue: str, exchange: str, routing_key: str, arguments: Table = Table.new()) needs { Io } fails { Error } {
+    let _ = channel_call(ch, .QueueUnbind { queue: queue.clone(), exchange: exchange.clone(), routing_key: routing_key.clone(), arguments: arguments.clone() }, "unbinding a queue")?
+}
+
+/// Drops the messages in a queue that aren't delivered yet. Returns how many.
+pub fn Channel.queue_purge(ch: Channel, queue: str) -> u32 needs { Io } fails { Error } {
+    match move channel_call(ch, .QueuePurge { queue: queue.clone() }, "purging a queue")? {
+        .QueuePurgeOk { message_count } => message_count,
+        _ => fail .Protocol("the wrong answer"),
+    }
+}
+
+/// Deletes a queue. Returns how many messages went with it. A queue that doesn't exist is no error.
+pub fn Channel.queue_delete(ch: Channel, queue: str, options: QueueDeleteOptions = QueueDeleteOptions {}) -> u32 needs { Io } fails { Error } {
+    match move channel_call(ch, .QueueDelete { queue: queue.clone(), if_unused: options.if_unused, if_empty: options.if_empty }, "deleting a queue")? {
+        .QueueDeleteOk { message_count } => message_count,
+        _ => fail .Protocol("the wrong answer"),
+    }
+}
+
+// ---- Exchanges ----
+
+/// Creates an exchange, unless it is there already. An existing one must have the same settings.
+///
+/// `kind` is `direct`, `fanout`, `topic`, `headers`, or a type that a plugin adds.
+pub fn Channel.exchange_declare(ch: Channel, exchange: str, kind: str, options: ExchangeDeclareOptions = ExchangeDeclareOptions {}) needs { Io } fails { Error } {
+    let ExchangeDeclareOptions { durable, auto_delete, internal: inside, arguments } = options.clone()
+    let _ = channel_call(ch, .ExchangeDeclare { exchange: exchange.clone(), kind: kind.clone(), passive: false, durable, auto_delete, internal: inside, arguments }, "declaring an exchange")?
+}
+
+/// Checks that an exchange exists. If it doesn't, this fails and the server closes the channel.
+pub fn Channel.exchange_declare_passive(ch: Channel, exchange: str) needs { Io } fails { Error } {
+    let m = internal.wire.Method.ExchangeDeclare {
+        exchange: exchange.clone(), kind: "direct", passive: true, durable: false, auto_delete: false, internal: false, arguments: Table.new(),
+    }
+    let _ = channel_call(ch, m, "looking for an exchange")?
+}
+
+/// Deletes an exchange. With `if_unused`, fails if it has bindings. One that doesn't exist is no error.
+pub fn Channel.exchange_delete(ch: Channel, exchange: str, if_unused: bool = false) needs { Io } fails { Error } {
+    let _ = channel_call(ch, .ExchangeDelete { exchange: exchange.clone(), if_unused }, "deleting an exchange")?
+}
+
+/// Sends messages from the exchange `source` on to the exchange `destination`, if their routing key fits.
+pub fn Channel.exchange_bind(ch: Channel, destination: str, source: str, routing_key: str, arguments: Table = Table.new()) needs { Io } fails { Error } {
+    let _ = channel_call(ch, .ExchangeBind { destination: destination.clone(), source: source.clone(), routing_key: routing_key.clone(), arguments: arguments.clone() }, "binding an exchange")?
+}
+
+/// Removes a binding with exactly these settings.
+pub fn Channel.exchange_unbind(ch: Channel, destination: str, source: str, routing_key: str, arguments: Table = Table.new()) needs { Io } fails { Error } {
+    let _ = channel_call(ch, .ExchangeUnbind { destination: destination.clone(), source: source.clone(), routing_key: routing_key.clone(), arguments: arguments.clone() }, "unbinding an exchange")?
+}

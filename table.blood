@@ -1,0 +1,139 @@
+/// Headers and arguments.
+namespace amqp
+
+/// One value in a [[Table]], such as a message header.
+///
+/// These are the types RabbitMQ knows. Two values are equal when their types and contents match, so
+/// `1` as an `I32` isn't equal to `1` as an `I64`.
+@derive(Eq, Show)
+pub enum Value {
+    Null,
+    Bool(bool),
+    I8(i8),
+    U8(u8),
+    I16(i16),
+    U16(u16),
+    I32(i32),
+    U32(u32),
+    I64(i64),
+    F32(f32),
+    F64(f64),
+    Decimal(Decimal),
+    Str(str),
+    /// Bytes, or text from the server that isn't valid UTF-8.
+    Bytes(Vec<u8>),
+    /// Seconds since 1970.
+    Timestamp(u64),
+    Array(Vec<Value>),
+    Table(Table),
+}
+
+/// `value` divided by ten, `scale` times.
+@derive(Copy, Eq, Show)
+pub struct Decimal {
+    pub scale: u8,
+    pub value: i32,
+}
+
+/// One named value of a [[Table]].
+@derive(Eq, Show)
+pub struct Field {
+    /// At most 255 bytes.
+    pub name: str,
+    pub value: Value,
+}
+
+/// An ordered list of named values: message headers, or the arguments of a queue.
+///
+/// ```blood
+/// let arguments = amqp.Table.new().with("x-queue-type", "quorum").with("x-delivery-limit", 5i32)
+/// ```
+@derive(Eq, Show)
+pub struct Table { priv fields: Vec<Field> }
+
+pub fn Table.new() -> Table { Table { fields: [] } }
+
+/// A table with these fields as they are, even if a name is there twice.
+pub fn Table.from_fields(move fields: Vec<Field>) -> Table { Table { fields } }
+
+pub fn Table.len(t: Table) -> u64 { t.fields.len() }
+
+pub fn Table.is_empty(t: Table) -> bool { t.fields.is_empty() }
+
+/// The fields in order.
+pub fn Table.fields(t: Table) -> [Field] { t.fields.view_of() }
+
+/// Sets `name` and returns the table, so calls can be chained.
+pub fn Table.with<T: ToValue>(move t: Table, name: view str, value: T) -> Table from {} {
+    t.insert(name, value)
+    t
+}
+
+/// Sets `name`, replacing its value in place or adding it at the end.
+pub fn Table.insert<T: ToValue>(mut t: Table, name: view str, value: T) {
+    let made = ToValue.to_value(value)
+    for field in mut t.fields {
+        if field.name == name {
+            field.value = move made
+            return
+        }
+    }
+    t.fields.push(Field { name: name.to_owned(), value: made })
+}
+
+/// Takes `name` out, if it is there.
+pub fn Table.remove(mut t: Table, name: str) -> Option<Value> {
+    let found = t.fields.find_index { f => f.name == name }
+    let .Some(i) = found else { return .None }
+    let Field { value, .. } = t.fields.remove(i) ?? return .None
+    .Some(value)
+}
+
+/// The value of `name`. If a server sent it twice, this is the first.
+pub fn Table.get_view(t: Table, name: str) -> Option<view Value> from { t } {
+    for i in 0..t.fields.len() { if t.fields[i].name == name { return .Some(t.fields[i].value) } }
+    .None
+}
+
+pub fn Table.contains(t: Table, name: str) -> bool { t.get_view(name) is .Some(_) }
+
+/// The text of a `Str`.
+pub fn Value.as_str(v: Value) -> Option<str> { if v is .Str(s) { .Some(s.clone()) } else { .None } }
+
+pub fn Value.as_bool(v: Value) -> Option<bool> { if v is .Bool(b) { .Some(b) } else { .None } }
+
+/// Any whole number. RabbitMQ and other clients pick the size themselves, so don't rely on one.
+pub fn Value.as_i64(v: Value) -> Option<i64> {
+    match v {
+        .I8(n) => .Some(n.to_i64()),
+        .U8(n) => .Some(n.to_i64()),
+        .I16(n) => .Some(n.to_i64()),
+        .U16(n) => .Some(n.to_i64()),
+        .I32(n) => .Some(n.to_i64()),
+        .U32(n) => .Some(n.to_i64()),
+        .I64(n) => .Some(n),
+        _ => .None,
+    }
+}
+
+/// Types that can be a [[Value]].
+pub trait ToValue {
+    fn to_value(x: Self) -> Value from {};
+}
+
+impl ToValue for Value { fn to_value(x: Self) -> Value { x.clone() } }
+impl ToValue for bool { fn to_value(x: Self) -> Value { .Bool(x) } }
+impl ToValue for i8 { fn to_value(x: Self) -> Value { .I8(x) } }
+impl ToValue for u8 { fn to_value(x: Self) -> Value { .U8(x) } }
+impl ToValue for i16 { fn to_value(x: Self) -> Value { .I16(x) } }
+impl ToValue for u16 { fn to_value(x: Self) -> Value { .U16(x) } }
+impl ToValue for i32 { fn to_value(x: Self) -> Value { .I32(x) } }
+impl ToValue for u32 { fn to_value(x: Self) -> Value { .U32(x) } }
+impl ToValue for i64 { fn to_value(x: Self) -> Value { .I64(x) } }
+impl ToValue for f32 { fn to_value(x: Self) -> Value { .F32(x) } }
+impl ToValue for f64 { fn to_value(x: Self) -> Value { .F64(x) } }
+impl ToValue for str { fn to_value(x: Self) -> Value { .Str(x.clone()) } }
+impl ToValue for Decimal { fn to_value(x: Self) -> Value { .Decimal(x) } }
+impl ToValue for Table { fn to_value(x: Self) -> Value { .Table(x.clone()) } }
+/// An array. For bytes, use `Value.Bytes`.
+impl<T: ToValue> ToValue for Vec<T> { fn to_value(x: Self) -> Value { .Array([ToValue.to_value(item) for item in x]) } }

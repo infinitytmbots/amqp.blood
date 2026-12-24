@@ -1,0 +1,161 @@
+/// The examples in docs/ that aren't in README.md, on a fake server.
+namespace amqp.readme
+
+fn handle(_queue: str, _body: [u8]) {}
+
+fn publish_all(connection: amqp.Connection, names: Vec<str>) -> Vec<Result<(), amqp.Error>> needs { amqp.Io, std.tasks.Tasks } {
+    std.tasks.par_map(names, { name => try publish_one(connection, name) })
+}
+
+fn publish_one(connection: amqp.Connection, name: str) needs { amqp.Io } fails { amqp.Error } {
+    let channel = connection.create_channel()?
+    defer channel.close()
+    let _ = channel.publish("", "names", name)?
+}
+
+fn connect_carefully(url: str) -> amqp.Connection needs { amqp.Io } fails { amqp.Error } {
+    let config = amqp.Config.from_url(url)?
+    config.connection_name = "checkout"
+    config.timeout_ms = 5_000
+    amqp.Connection.connect_with(config)?
+}
+
+fn serve(channel: amqp.Channel, queues: Vec<str>) needs { amqp.Io } fails { amqp.Error } {
+    channel.qos(50)?
+    for queue in queues { let _ = channel.consume(queue, amqp.ConsumeOptions { consumer_tag: queue.clone() })? }
+    while channel.next_event(1000)? is .Some(event) {
+        match event {
+            .Delivery(message) => {
+                handle(message.consumer_tag, message.body)
+                channel.ack(message)?
+            },
+            .Cancelled { consumer_tag } => fail .Argument("the queue ${consumer_tag} is gone"),
+        }
+    }
+}
+
+fn resize_in_parallel(channel: amqp.Channel) needs { amqp.Io, std.tasks.Tasks } fails { amqp.Error } {
+    channel.qos(8)?
+    let consumer = channel.consume("images")?
+    let _ = all { resize_next(channel, consumer)?, resize_next(channel, consumer)?, resize_next(channel, consumer)?, resize_next(channel, consumer)? }
+}
+
+fn resize_next(channel: amqp.Channel, consumer: amqp.Consumer) needs { amqp.Io } fails { amqp.Error } {
+    while consumer.next()? is .Some(message) {
+        if resize(message.body) { channel.ack(message)? } else { channel.reject(message, false)? }
+    }
+}
+
+fn describe(e: amqp.Error) -> str {
+    match e {
+        .ChannelClosed(why) if why.code == 406 => "it exists with other settings",
+        .ChannelClosed(why) => "refused: ${why.text}",
+        _ if e.is_connection_lost() => "the connection is gone",
+        _ => "$e",
+    }
+}
+
+fn publish_safely(channel: amqp.Channel, orders: Vec<str>) -> Vec<str> needs { amqp.Io } fails { amqp.Error } {
+    let numbers: Vec<u64> = []
+    let sent: Result<(), amqp.Error> = try {
+        channel.confirm_select()?
+        for order in orders { numbers.push(channel.publish("shop", "order.placed", order)?) }
+        channel.wait_for_confirms()?
+        .Ok(())
+    } catch { e => .Err(e) }
+    match sent {
+        .Ok(_) => [],
+        // Some queues may already have accepted a refused publish. Deduplicate by order ID.
+        .Err(.Nacked(refused)) => [orders[i].clone() for i in 0..orders.len() if refused.contains(numbers[i])],
+        .Err(e) if e.is_connection_lost() => {
+            let retry: Vec<str> = []
+            for i in 0..orders.len() {
+                if i >= numbers.len() || (try channel.wait_for_confirm(numbers[i])) is .Err(_) {
+                    retry.push(orders[i].clone())
+                }
+            }
+            retry
+        },
+        .Err(e) => fail e.clone(),
+    }
+}
+
+fn publish_or_fail(channel: amqp.Channel, key: str, body: str) -> bool needs { amqp.Io } fails { amqp.Error } {
+    channel.confirm_select()?
+    channel.publish("shop", key, body, amqp.Properties {}, true)?
+    channel.wait_for_confirms()?
+    channel.take_returns()?.is_empty()
+}
+
+fn listen(channel: amqp.Channel, pattern: str) -> amqp.Consumer from { channel } needs { amqp.Io } fails { amqp.Error } {
+    let queue = channel.queue_declare("", amqp.QueueDeclareOptions { exclusive: true, durable: false })?.name
+    channel.queue_bind(queue, "shop", pattern)?
+    channel.consume(queue)?
+}
+
+test "names are published in parallel" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let fake = amqp.Fake.new()
+        defer fake.close()
+        let connection = fake.connect()?
+        defer connection.close()
+        let channel = connection.create_channel()?
+        defer channel.close()
+        channel.queue_declare("names")?
+        for r in publish_all(connection, ["Ada", "Bo", "Cam"]) { assert r is .Ok(_) }
+        assert connection.is_open() && channel.queue_declare_passive("names")?.message_count == 3
+    }
+}
+
+test "the retry list includes refusals and unsent orders" {
+    provide { std.sys.Host } {
+        let fake = amqp.Fake.new()
+        defer fake.close()
+        let connection = fake.connect()?
+        defer connection.close()
+        let channel = connection.create_channel()?
+        defer channel.close()
+        set_up(channel)?
+        assert publish_safely(channel, ["a", "b"])?.is_empty()
+        fake.nack_next()
+        assert publish_safely(channel, ["c", "d"])? == ["c"]
+        assert publish_or_fail(channel, "order.placed", "e")? && !publish_or_fail(channel, "nobody", "f")?
+        fake.disconnect()
+        assert publish_safely(channel, ["g", "h"])? == ["g", "h"]
+    }
+}
+
+test "one task serves many queues, and several tasks serve one" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let fake = amqp.Fake.new()
+        defer fake.close()
+        let connection = fake.connect()?
+        defer connection.close()
+        let channel = connection.create_channel()?
+        defer channel.close()
+        set_up(channel)?
+        let orders = listen(channel, "order.#")?
+        channel.publish("shop", "order.placed.today", "x")?
+        assert orders.next()? is .Some(m) && m.routing_key == "order.placed.today"
+
+        let other = connection.create_confirm_channel()?
+        defer other.close()
+        for queue in ["a", "b", "images"] {
+            other.queue_declare(queue)?
+            for _ in 0..3 { other.publish("", queue, "x")? }
+        }
+        serve(other, ["a", "b"])?
+        assert fake.ready("a") == .Some(0) && fake.unacked("b") == .Some(0)
+        let third = connection.create_channel()?
+        defer third.close()
+        race { resize_in_parallel(third)?, wait_until_empty(other, "images")? }
+        assert fake.ready("images") == .Some(0)
+    }
+}
+
+test "errors are described" {
+    let why = amqp.CloseReason { code: 406, text: "inequivalent arg" }
+    assert describe(.ChannelClosed(why)) == "it exists with other settings"
+    assert describe(.Network { address: "h:1", reason: "gone" }) == "the connection is gone"
+    assert describe(.Closed("the channel is closed")) == "the channel is closed"
+}

@@ -1,0 +1,89 @@
+/// What can go wrong when talking to RabbitMQ.
+namespace amqp
+
+/// Every failure in this package.
+///
+/// After a failure of one channel, such as [[Error.ChannelClosed]], the connection and its other
+/// channels go on. [[Error.is_connection_lost]] tells when the whole connection is gone.
+@derive(Eq)
+pub enum Error {
+    /// The address or a setting is wrong. The text never quotes the address.
+    Config(str),
+    /// An argument the server would refuse or misread. Nothing was sent.
+    Argument(str),
+    /// The connection couldn't be opened, or broke.
+    Network { address: str, reason: str },
+    /// TLS refused the server, or the server refused TLS.
+    Tls { address: str, reason: str },
+    /// The server refused the login.
+    Auth(str),
+    /// The server sent something that isn't valid AMQP. The connection was closed.
+    Protocol(str),
+    /// The server closed the connection.
+    ConnectionClosed(CloseReason),
+    /// The server closed the channel, usually because of an earlier call on it. Open a new one.
+    ChannelClosed(CloseReason),
+    /// The server cancelled this consumer, by its tag: its queue was deleted or moved, or a message
+    /// waited too long for an acknowledgement. The channel goes on.
+    ConsumerCancelled(str),
+    /// Time ran out. A channel whose call was still unanswered is closed.
+    Timeout { doing: str },
+    /// The server takes no messages for now, and didn't change its mind in time. This one wasn't sent.
+    Blocked { reason: str },
+    /// The server refused these publish numbers. Some queues may already have accepted them.
+    Nacked(Vec<u64>),
+    /// The channel, or the whole connection, was already closed on this side.
+    Closed(str),
+    /// The task was cancelled while it waited.
+    Cancelled,
+}
+
+/// Why the server closed a channel or a connection.
+@derive(Eq, Show)
+pub struct CloseReason {
+    /// AMQP's reply code, such as 404 if a queue doesn't exist, or 406 if it exists with other settings.
+    pub code: u16,
+    /// The server's explanation. It can contain names of queues and exchanges.
+    pub text: str,
+    /// The call that caused it, such as 50 and 10 for `queue_declare`. 0 if none did.
+    pub class_id: u16 = 0,
+    pub method_id: u16 = 0,
+}
+
+/// True if the connection is gone, and with it all its channels.
+pub fn Error.is_connection_lost(e: Error) -> bool {
+    match e {
+        .Network { .. } | .Tls { .. } | .Protocol(_) | .ConnectionClosed(_) => true,
+        _ => false,
+    }
+}
+
+/// The server's reply code, if it closed the channel or the connection.
+pub fn Error.code(e: Error) -> Option<u16> {
+    match e {
+        .ConnectionClosed(why) | .ChannelClosed(why) => .Some(why.code),
+        _ => .None,
+    }
+}
+
+/// A sentence for people.
+impl std.Show for Error {
+    fn show(e: Self, mut out: str) {
+        match e {
+            .Config(why) => out.push("invalid AMQP configuration: $why"),
+            .Argument(why) => out.push(why),
+            .Network { address, reason } => out.push("${address}: ${reason}"),
+            .Tls { address, reason } => out.push("${address}: TLS failed: ${reason}"),
+            .Auth(why) => out.push("AMQP login failed: $why"),
+            .Protocol(why) => out.push("unexpected data from the AMQP server: $why"),
+            .ConnectionClosed(why) => out.push("the server closed the connection: ${why.text} (code ${why.code})"),
+            .ChannelClosed(why) => out.push("the server closed the channel: ${why.text} (code ${why.code})"),
+            .ConsumerCancelled(tag) => out.push("the server cancelled the consumer ${tag}"),
+            .Timeout { doing } => out.push("timed out ${doing}"),
+            .Blocked { reason } => out.push("the server takes no messages for now: ${reason}"),
+            .Nacked(tags) => out.push("the server refused ${tags.len()} of the messages"),
+            .Closed(what) => out.push(what),
+            .Cancelled => out.push("the task was cancelled"),
+        }
+    }
+}

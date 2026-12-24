@@ -1,0 +1,624 @@
+/// The server's side of AMQP, in memory, for [[amqp.Fake]]. It follows RabbitMQ in what it answers
+/// and refuses, but knows no time: nothing expires.
+namespace amqp.internal.broker
+
+priv const FRAME_MAX: u64 = 131_072
+
+pub struct Broker {
+    pub lines: Vec<Line> = [],
+    priv channels: Vec<Channel> = [],
+    priv exchanges: Vec<Exchange> = [
+        Exchange { name: "", kind: "direct" }, Exchange { name: "amq.direct", kind: "direct" }, Exchange { name: "amq.fanout", kind: "fanout" },
+        Exchange { name: "amq.topic", kind: "topic" },
+    ],
+    priv queues: Vec<Queue> = [],
+    priv bindings: Vec<Binding> = [],
+    /// In the order they started.
+    priv consumers: Vec<Consumer> = [],
+    /// For names, and for the order of messages.
+    priv counter: u64 = 0,
+    pub blocked: Option<str> = .None,
+    /// How many messages to refuse from now on.
+    pub refusals: u64 = 0,
+}
+
+/// One connection.
+pub struct Line {
+    pub id: u64,
+    priv input: std.bytes.Bytes = std.bytes.Bytes.new(),
+    /// Bytes on their way to the client.
+    pub output: std.bytes.Bytes = std.bytes.Bytes.new(),
+    /// How much of `output` the client has.
+    priv taken: u64 = 0,
+    priv greeted: bool = false,
+    pub ended: bool = false,
+}
+
+priv struct Channel {
+    line: u64,
+    id: u16,
+    /// Set when the server has closed it and waits for the client to agree.
+    closing: bool = false,
+    confirms: bool = false,
+    published: u64 = 0,
+    delivered: u64 = 0,
+    prefetch: u64 = 0,
+    prefetch_all: u64 = 0,
+    unacked: Vec<Unacked> = [],
+    /// The message being received.
+    exchange: str = "",
+    routing_key: str = "",
+    mandatory: bool = false,
+    size: u64 = 0,
+    properties: amqp.Properties = amqp.Properties {},
+    body: Vec<u8> = [],
+}
+
+priv struct Unacked { tag: u64, queue: str, consumer: str, message: Message }
+
+priv struct Message { number: u64, exchange: str, routing_key: str, properties: amqp.Properties, body: Vec<u8>, redelivered: bool = false }
+
+@derive(Eq)
+priv struct Exchange { name: str, kind: str, durable: bool = true, auto_delete: bool = false, internal: bool = false, arguments: amqp.Table = amqp.Table.new() }
+
+priv struct Queue {
+    name: str,
+    durable: bool,
+    /// The connection that has it for itself.
+    owner: Option<u64>,
+    auto_delete: bool,
+    arguments: amqp.Table,
+    ready: std.VecDeque<Message> = std.VecDeque.new(),
+}
+
+@derive(Eq)
+priv struct Binding { source: str, target: str, to_queue: bool, key: str, arguments: amqp.Table }
+
+priv struct Consumer { line: u64, channel: u16, tag: str, queue: str, no_ack: bool, exclusive: bool, prefetch: u64 }
+
+/// A call the server refuses.
+priv enum Refusal {
+    Channel(amqp.CloseReason),
+    Connection(amqp.CloseReason),
+}
+
+priv fn refuse(code: u16, text: str, class_id: u16, method_id: u16) -> Refusal { .Channel(amqp.CloseReason { code, text: text.clone(), class_id, method_id }) }
+
+pub fn Broker.new() -> Broker { Broker {} }
+
+/// Opens a connection.
+pub fn Broker.dial(mut b: Broker) -> u64 {
+    b.counter += 1
+    b.lines.push(Line { id: b.counter })
+    b.counter
+}
+
+priv fn Broker.line_at(b: Broker, id: u64) -> Option<u64> { b.lines.find_index { l => l.id == id } }
+
+/// True if the client of this connection has something to find out.
+pub fn Line.has_news(l: Line) -> bool { l.ended || l.taken < l.output.len() }
+
+/// Hands the client at most `most` bytes. `.None` if the connection is over.
+pub fn Broker.take_output(mut b: Broker, id: u64, most: u64, mut out: std.bytes.Bytes) -> Option<u64> {
+    let .Some(i) = b.line_at(id) else { return .None }
+    let from = b.lines[i].taken
+    let n = std.num.min(b.lines[i].output.len() - from, most)
+    if n == 0 { return if b.lines[i].ended { .None } else { .Some(0) } }
+    out.push_bytes(b.lines[i].output.view_range(from, from + n))
+    b.lines[i].taken = from + n
+    if b.lines[i].taken == b.lines[i].output.len() {
+        b.lines[i].output.clear()
+        b.lines[i].taken = 0
+    }
+    .Some(n)
+}
+
+/// Breaks a connection. Its messages go back to their queues.
+pub fn Broker.drop_line(mut b: Broker, id: u64) {
+    let .Some(i) = b.line_at(id) else { return }
+    b.lines[i].ended = true
+    let open = [c.id for c in b.channels if c.line == id]
+    for channel in open { b.drop_channel(id, channel) }
+    let own = [q.name.clone() for q in b.queues if q.owner == .Some(id)]
+    for name in own { b.drop_queue(name) }
+    b.deliver()
+}
+
+/// Forgets a connection that the client has closed.
+pub fn Broker.forget_line(mut b: Broker, id: u64) {
+    b.drop_line(id)
+    b.lines.retain { l => l.id != id }
+}
+
+/// Messages in a queue that wait for a consumer, and those that wait for an acknowledgement.
+pub fn Broker.count(b: Broker, queue: str) -> Option<(u64, u64)> {
+    let .Some(i) = b.queue_at(queue) else { return .None }
+    let open: u64 = 0
+    for c in b.channels { for u in c.unacked { if u.queue == queue { open += 1 } } }
+    .Some((b.queues[i].ready.len(), open))
+}
+
+pub fn Broker.set_blocked(mut b: Broker, reason: Option<str>) {
+    b.blocked = reason.clone()
+    for i in 0..b.lines.len() {
+        if !b.lines[i].greeted || b.lines[i].ended { continue }
+        let id = b.lines[i].id
+        b.say(id, 0, if reason is .Some(why) { .Blocked { reason: why.clone() } } else { .Unblocked })
+    }
+}
+
+priv fn Broker.say(mut b: Broker, line: u64, channel: u16, m: amqp.internal.wire.Method) {
+    if b.line_at(line) is .Some(i) { amqp.internal.wire.write_method(mut b.lines[i].output, channel, m, FRAME_MAX) ?? () }
+}
+
+priv fn Broker.say_message(mut b: Broker, line: u64, channel: u16, m: amqp.internal.wire.Method, message: Message) {
+    if b.line_at(line) is .Some(i) { amqp.internal.wire.write_message(mut b.lines[i].output, channel, m, message.properties, message.body, FRAME_MAX) ?? () }
+}
+
+/// Takes in bytes from the client of a connection.
+pub fn Broker.receive(mut b: Broker, id: u64, bytes: [u8]) {
+    let .Some(i) = b.line_at(id) else { return }
+    b.lines[i].input.push_bytes(bytes)
+    let input = std.mem.take(mut b.lines[i].input)
+    if !b.lines[i].greeted {
+        if input.len() < 8 {
+            b.lines[i].input = input
+            return
+        }
+        b.lines[i].greeted = true
+        input.consume(8)
+        let can = amqp.Table.new().with("consumer_cancel_notify", true).with("connection.blocked", true).with("publisher_confirms", true).with("basic.nack", true)
+        let about = amqp.Table.new().with("product", "amqp.Fake").with("capabilities", can)
+        b.say(id, 0, .Start { version_major: 0, version_minor: 9, server_properties: about, mechanisms: "PLAIN", locales: "en_US" })
+    }
+    let at: u64 = 0
+    let went: Result<(), amqp.Error> = try {
+        while amqp.internal.wire.next_frame(input, at, FRAME_MAX)? is .Some(f) {
+            b.take_frame(id, f, input.view_range(f.from, f.to))?
+            at = f.end()
+        }
+        .Ok(())
+    } catch { e => .Err(e) }
+    if went is .Err(e) {
+        b.say(id, 0, .Close(amqp.CloseReason { code: 501, text: "$e" }))
+        b.drop_line(id)
+        return
+    }
+    input.consume(at)
+    if b.line_at(id) is .Some(j) { b.lines[j].input = input }
+    b.deliver()
+}
+
+priv fn Broker.take_frame(mut b: Broker, line: u64, f: amqp.internal.wire.Frame, payload: [u8]) fails { amqp.Error } {
+    if f.kind == amqp.internal.wire.FRAME_HEARTBEAT { return }
+    if f.channel == 0 {
+        match amqp.internal.wire.read_method(payload)? {
+            .StartOk { .. } => b.say(line, 0, .Tune { channel_max: 2047, frame_max: 131_072, heartbeat: 60 }),
+            .Open { .. } => {
+                b.say(line, 0, .OpenOk)
+                if b.blocked is .Some(reason) { b.say(line, 0, .Blocked { reason: reason.clone() }) }
+            },
+            .Close(_) => {
+                b.say(line, 0, .CloseOk)
+                b.drop_line(line)
+            },
+            _ => (),
+        }
+        return
+    }
+    let at = b.channels.find_index { c => c.line == line && c.id == f.channel }
+    let .Some(i) = at else {
+        if f.kind == amqp.internal.wire.FRAME_METHOD && amqp.internal.wire.read_method(payload)? is .ChannelOpen {
+            b.channels.push(Channel { line, id: f.channel })
+            b.say(line, f.channel, .ChannelOpenOk)
+            return
+        }
+        fail .Protocol("a frame for channel ${f.channel}, which isn't open")
+    }
+    if b.channels[i].closing {
+        if f.kind == amqp.internal.wire.FRAME_METHOD {
+            match amqp.internal.wire.read_method(payload)? {
+                .ChannelCloseOk => b.drop_channel(line, f.channel),
+                .ChannelClose(_) => {
+                    b.say(line, f.channel, .ChannelCloseOk)
+                    b.drop_channel(line, f.channel)
+                },
+                _ => (),
+            }
+        }
+        return
+    }
+    let done: Result<(), Refusal> = if f.kind == amqp.internal.wire.FRAME_METHOD {
+        let m = amqp.internal.wire.read_method(payload)?
+        try b.obey(i, m)
+    } else if f.kind == amqp.internal.wire.FRAME_HEADER {
+        let (size, properties) = amqp.internal.wire.read_header(payload)?
+        b.channels[i].size = size
+        b.channels[i].properties = properties
+        b.channels[i].body = []
+        if size == 0 { try b.take_message(i) } else { .Ok(()) }
+    } else {
+        for x in payload { b.channels[i].body.push(x) }
+        if b.channels[i].body.len() >= b.channels[i].size { try b.take_message(i) } else { .Ok(()) }
+    }
+    match done {
+        .Ok(_) => (),
+        .Err(.Channel(why)) => {
+            b.say(line, f.channel, .ChannelClose(why.clone()))
+            b.quiet_channel(line, f.channel)
+            if b.channels.find_index({ c => c.line == line && c.id == f.channel }) is .Some(j) { b.channels[j].closing = true }
+        },
+        .Err(.Connection(why)) => {
+            b.say(line, 0, .Close(why.clone()))
+            b.drop_line(line)
+        },
+    }
+}
+
+/// Stops the consumers of a channel, and puts its messages back.
+priv fn Broker.quiet_channel(mut b: Broker, line: u64, id: u16) {
+    let gone = [c.queue.clone() for c in b.consumers if c.line == line && c.channel == id]
+    b.consumers.retain { c => !(c.line == line && c.channel == id) }
+    if b.channels.find_index({ c => c.line == line && c.id == id }) is .Some(i) {
+        let back = std.mem.take(mut b.channels[i].unacked)
+        for u in back { b.put_back(u) }
+    }
+    for queue in gone { b.after_cancel(queue) }
+}
+
+priv fn Broker.drop_channel(mut b: Broker, line: u64, id: u16) {
+    b.quiet_channel(line, id)
+    b.channels.retain { c => !(c.line == line && c.id == id) }
+}
+
+priv fn Broker.put_back(mut b: Broker, u: Unacked) {
+    let .Some(q) = b.queue_at(u.queue) else { return }
+    let earlier: Vec<Message> = []
+    while (if b.queues[q].ready.front() is .Some(m) { m.number < u.message.number } else { false }) {
+        if b.queues[q].ready.pop_front() is .Some(m) { earlier.push(m) }
+    }
+    b.queues[q].ready.push_front(Message { redelivered: true, ..u.message.clone() })
+    while earlier.try_pop() is .Some(m) { b.queues[q].ready.push_front(m) }
+}
+
+priv fn Broker.queue_at(b: Broker, name: str) -> Option<u64> { b.queues.find_index { q => q.name == name } }
+
+priv fn Broker.exchange_at(b: Broker, name: str) -> Option<u64> { b.exchanges.find_index { e => e.name == name } }
+
+/// Finds a queue that this connection may use.
+priv fn Broker.need_queue(b: Broker, line: u64, name: str, class: u16, method: u16) -> u64 fails { Refusal } {
+    let .Some(i) = b.queue_at(name) else { fail refuse(404, "NOT_FOUND - no queue '$name' in vhost '/'", class, method) }
+    if b.queues[i].owner is .Some(owner) && owner != line {
+        fail refuse(405, "RESOURCE_LOCKED - cannot obtain exclusive access to locked queue '$name' in vhost '/'", class, method)
+    }
+    i
+}
+
+priv fn Broker.need_exchange(b: Broker, name: str, class: u16, method: u16) -> u64 fails { Refusal } {
+    let .Some(i) = b.exchange_at(name) else { fail refuse(404, "NOT_FOUND - no exchange '$name' in vhost '/'", class, method) }
+    i
+}
+
+priv fn Broker.new_name(mut b: Broker, start: str) -> str {
+    b.counter += 1
+    "$start${b.counter}"
+}
+
+/// Does what a method asks for.
+priv fn Broker.obey(mut b: Broker, at: u64, m: amqp.internal.wire.Method) fails { Refusal } {
+    let line = b.channels[at].line
+    let id = b.channels[at].id
+    let answer: amqp.internal.wire.Method = match m {
+        .ChannelClose(_) => {
+            b.say(line, id, .ChannelCloseOk)
+            return b.drop_channel(line, id)
+        },
+        .ExchangeDeclare { exchange, kind, passive, durable, auto_delete, internal, arguments } => {
+            if passive { let _ = b.need_exchange(exchange, 40, 10)? } else {
+                if kind != "direct" && kind != "fanout" && kind != "topic" {
+                    fail .Connection(amqp.CloseReason { code: 503, text: "COMMAND_INVALID - amqp.Fake has no exchanges of type '$kind'", class_id: 40, method_id: 10 })
+                }
+                let wanted = Exchange { name: exchange.clone(), kind: kind.clone(), durable, auto_delete, internal, arguments: arguments.clone() }
+                match b.exchange_at(exchange) {
+                    .Some(i) => { if b.exchanges[i] != wanted { fail refuse(406, "PRECONDITION_FAILED - inequivalent arg for exchange '$exchange' in vhost '/'", 40, 10) } },
+                    .None => b.exchanges.push(wanted),
+                }
+            }
+            .ExchangeDeclareOk
+        },
+        .ExchangeDelete { exchange, if_unused } => {
+            if if_unused && b.bindings.any({ x => x.source == exchange }) { fail refuse(406, "PRECONDITION_FAILED - exchange '$exchange' in vhost '/' in use", 40, 20) }
+            b.exchanges.retain { e => e.name != exchange }
+            b.bindings.retain { x => x.source != exchange && (x.to_queue || x.target != exchange) }
+            .ExchangeDeleteOk
+        },
+        .ExchangeBind { destination, source, routing_key, arguments } => {
+            let _ = b.need_exchange(source, 40, 30)?
+            let _ = b.need_exchange(destination, 40, 30)?
+            b.bind(Binding { source: source.clone(), target: destination.clone(), to_queue: false, key: routing_key.clone(), arguments: arguments.clone() })
+            .ExchangeBindOk
+        },
+        .ExchangeUnbind { destination, source, routing_key, arguments } => {
+            b.unbind(Binding { source: source.clone(), target: destination.clone(), to_queue: false, key: routing_key.clone(), arguments: arguments.clone() })
+            .ExchangeUnbindOk
+        },
+        .QueueDeclare { queue, passive, durable, exclusive, auto_delete, arguments } => {
+            let name = if queue.is_empty() { b.new_name("amq.gen-") } else { queue.clone() }
+            let owner: Option<u64> = if exclusive { .Some(line) } else { .None }
+            if passive || b.queue_at(name).is_some() {
+                let i = b.need_queue(line, name, 50, 10)?
+                let q = b.queues[i]
+                if !passive && (q.durable != durable || q.owner != owner || q.auto_delete != auto_delete || q.arguments != arguments) {
+                    fail refuse(406, "PRECONDITION_FAILED - inequivalent arg for queue '$name' in vhost '/'", 50, 10)
+                }
+            } else {
+                b.queues.push(Queue { name: name.clone(), durable, owner, auto_delete, arguments: arguments.clone() })
+            }
+            let count = b.queues[b.need_queue(line, name, 50, 10)?].ready.len().to_u32()
+            .QueueDeclareOk { queue: name.clone(), message_count: count, consumer_count: b.consumers.count({ c => c.queue == name }).to_u32() }
+        },
+        .QueueBind { queue, exchange, routing_key, arguments } => {
+            let _ = b.need_queue(line, queue, 50, 20)?
+            let _ = b.need_exchange(exchange, 50, 20)?
+            b.bind(Binding { source: exchange.clone(), target: queue.clone(), to_queue: true, key: routing_key.clone(), arguments: arguments.clone() })
+            .QueueBindOk
+        },
+        .QueueUnbind { queue, exchange, routing_key, arguments } => {
+            let _ = b.need_queue(line, queue, 50, 50)?
+            b.unbind(Binding { source: exchange.clone(), target: queue.clone(), to_queue: true, key: routing_key.clone(), arguments: arguments.clone() })
+            .QueueUnbindOk
+        },
+        .QueuePurge { queue } => {
+            let i = b.need_queue(line, queue, 50, 30)?
+            .QueuePurgeOk { message_count: std.mem.take(mut b.queues[i].ready).len().to_u32() }
+        },
+        .QueueDelete { queue, if_unused, if_empty } => {
+            if b.queue_at(queue) is .None { .QueueDeleteOk { message_count: 0 } } else {
+                let i = b.need_queue(line, queue, 50, 40)?
+                let count = b.queues[i].ready.len()
+                if if_unused && b.consumers.any({ c => c.queue == queue }) { fail refuse(406, "PRECONDITION_FAILED - queue '$queue' in vhost '/' in use", 50, 40) }
+                if if_empty && count > 0 { fail refuse(406, "PRECONDITION_FAILED - queue '$queue' in vhost '/' not empty", 50, 40) }
+                b.drop_queue(queue)
+                .QueueDeleteOk { message_count: count.to_u32() }
+            }
+        },
+        .Qos { prefetch_count, global } => {
+            if global { b.channels[at].prefetch_all = prefetch_count.to_u64() } else { b.channels[at].prefetch = prefetch_count.to_u64() }
+            .QosOk
+        },
+        .Consume { queue, consumer_tag, no_ack, exclusive, .. } => {
+            let _ = b.need_queue(line, queue, 60, 20)?
+            let taken = b.consumers.any { c => c.queue == queue && (c.exclusive || exclusive) }
+            if taken { fail refuse(403, "ACCESS_REFUSED - queue '$queue' in vhost '/' in exclusive use", 60, 20) }
+            let tag = if consumer_tag.is_empty() { b.new_name("amq.ctag-") } else { consumer_tag.clone() }
+            if b.consumers.any({ c => c.line == line && c.channel == id && c.tag == tag }) {
+                fail .Connection(amqp.CloseReason { code: 530, text: "NOT_ALLOWED - attempt to reuse consumer tag '$tag'", class_id: 60, method_id: 20 })
+            }
+            b.consumers.push(Consumer { line, channel: id, tag: tag.clone(), queue: queue.clone(), no_ack, exclusive, prefetch: b.channels[at].prefetch })
+            .ConsumeOk { consumer_tag: tag }
+        },
+        .Cancel { consumer_tag, .. } => {
+            let gone = [c.queue.clone() for c in b.consumers if c.line == line && c.channel == id && c.tag == consumer_tag]
+            b.consumers.retain { c => !(c.line == line && c.channel == id && c.tag == consumer_tag) }
+            for queue in gone { b.after_cancel(queue) }
+            .CancelOk { consumer_tag: consumer_tag.clone() }
+        },
+        .Publish { exchange, routing_key, mandatory } => {
+            b.channels[at].exchange = exchange.clone()
+            b.channels[at].routing_key = routing_key.clone()
+            b.channels[at].mandatory = mandatory
+            return
+        },
+        .Get { queue, no_ack } => return b.answer_get(at, queue, no_ack)?,
+        .Ack { delivery_tag, multiple } => {
+            let _ = b.take_unacked(at, delivery_tag, multiple, 80)?
+            return
+        },
+        .Nack { delivery_tag, multiple, requeue } => return b.turn_down(at, delivery_tag, multiple, requeue, 120)?,
+        .Reject { delivery_tag, requeue } => return b.turn_down(at, delivery_tag, false, requeue, 90)?,
+        .ConfirmSelect => {
+            b.channels[at].confirms = true
+            .ConfirmSelectOk
+        },
+        _ => fail .Connection(amqp.CloseReason { code: 540, text: "NOT_IMPLEMENTED - amqp.Fake doesn't know this method" }),
+    }
+    b.say(line, id, answer)
+}
+
+priv fn Broker.bind(mut b: Broker, move binding: Binding) { if !b.bindings.contains(binding) { b.bindings.push(binding) } }
+
+priv fn Broker.unbind(mut b: Broker, binding: Binding) { b.bindings.retain { x => x != binding } }
+
+/// Deletes a queue, and tells its consumers.
+priv fn Broker.drop_queue(mut b: Broker, name: str) {
+    let told = [(c.line, c.channel, c.tag.clone()) for c in b.consumers if c.queue == name]
+    b.consumers.retain { c => c.queue != name }
+    b.bindings.retain { x => !(x.to_queue && x.target == name) }
+    b.queues.retain { q => q.name != name }
+    for (line, channel, tag) in told { b.say(line, channel, .Cancel { consumer_tag: tag.clone(), nowait: true }) }
+}
+
+priv fn Broker.after_cancel(mut b: Broker, queue: str) {
+    let .Some(i) = b.queue_at(queue) else { return }
+    if b.queues[i].auto_delete && !b.consumers.any({ c => c.queue == queue }) { b.drop_queue(queue) }
+}
+
+// ---- Messages ----
+
+/// A message has arrived in full.
+priv fn Broker.take_message(mut b: Broker, at: u64) fails { Refusal } {
+    b.counter += 1
+    let message = Message {
+        number: b.counter, exchange: b.channels[at].exchange.clone(), routing_key: b.channels[at].routing_key.clone(), properties: b.channels[at].properties.clone(),
+        body: std.mem.take(mut b.channels[at].body),
+    }
+    let line = b.channels[at].line
+    let id = b.channels[at].id
+    if message.exchange != "" {
+        let i = b.need_exchange(message.exchange, 60, 40)?
+        if b.exchanges[i].internal { fail refuse(403, "ACCESS_REFUSED - cannot publish to internal exchange '${message.exchange}' in vhost '/'", 60, 40) }
+    }
+    // Only messages after `confirm.select` count.
+    if b.channels[at].confirms { b.channels[at].published += 1 }
+    let tag = b.channels[at].published
+    if b.refusals > 0 && b.channels[at].confirms {
+        b.refusals -= 1
+        return b.say(line, id, .Nack { delivery_tag: tag, multiple: false, requeue: false })
+    }
+    if !b.route(message) && b.channels[at].mandatory {
+        b.say_message(line, id, .Return { code: 312, text: "NO_ROUTE", exchange: message.exchange.clone(), routing_key: message.routing_key.clone() }, message)
+    }
+    if b.channels[at].confirms { b.say(line, id, .Ack { delivery_tag: tag, multiple: false }) }
+}
+
+/// Puts a message into every queue it belongs to. False if there is none.
+priv fn Broker.route(mut b: Broker, message: Message) -> bool {
+    let queues: Vec<str> = []
+    b.follow(message.exchange, message.routing_key, mut queues, mut [])
+    for name in queues { if b.queue_at(name) is .Some(i) { b.queues[i].ready.push_back(message.clone()) } }
+    !queues.is_empty()
+}
+
+/// Collects the queues that an exchange leads to.
+priv fn Broker.follow(b: Broker, exchange: str, key: str, mut queues: Vec<str>, mut seen: Vec<str>) {
+    if exchange.is_empty() {
+        if b.queue_at(key) is .Some(_) && !queues.contains(key) { queues.push(key.clone()) }
+        return
+    }
+    let .Some(i) = b.exchange_at(exchange) else { return }
+    if seen.contains(exchange) { return }
+    seen.push(exchange.clone())
+    let hit = false
+    for x in b.bindings {
+        if x.source != exchange || !fits(b.exchanges[i].kind, x.key, key) { continue }
+        hit = true
+        if !x.to_queue { b.follow(x.target, key, mut queues, mut seen) } else if !queues.contains(x.target) { queues.push(x.target.clone()) }
+    }
+    if !hit && text_in(b.exchanges[i].arguments, "alternate-exchange") is .Some(other) { b.follow(other, key, mut queues, mut seen) }
+}
+
+priv fn fits(kind: str, pattern: str, key: str) -> bool {
+    match kind {
+        "fanout" => true,
+        "topic" => topic_fits(words_of(pattern), 0, words_of(key), 0),
+        _ => pattern == key,
+    }
+}
+
+priv fn words_of(text: str) -> Vec<str> { if text.is_empty() { [] } else { text.split(".") } }
+
+/// `*` stands for one word, and `#` for any number of them.
+priv fn topic_fits(pattern: Vec<str>, p: u64, words: Vec<str>, w: u64) -> bool {
+    if p == pattern.len() { return w == words.len() }
+    if pattern[p] == "#" {
+        for skip in w..=words.len() { if topic_fits(pattern, p + 1, words, skip) { return true } }
+        return false
+    }
+    w < words.len() && (pattern[p] == "*" || pattern[p] == words[w]) && topic_fits(pattern, p + 1, words, w + 1)
+}
+
+/// Whether a topic pattern fits a routing key.
+pub fn matches_topic(pattern: str, key: str) -> bool { fits("topic", pattern, key) }
+
+/// Hands messages to consumers that have room for them.
+priv fn Broker.deliver(mut b: Broker) {
+    loop {
+        let moved = false
+        for q in 0..b.queues.len() {
+            if b.queues[q].ready.is_empty() { continue }
+            let .Some(c) = b.next_consumer(b.queues[q]) else { continue }
+            let .Some(message) = b.queues[q].ready.pop_front() else { continue }
+            // The next message goes to the next consumer.
+            let consumer = b.consumers.remove(c) ?? continue
+            b.hand_over(consumer, message)
+            if has_one_active(b.queues[q]) { b.consumers.insert(c, consumer) ?? () } else { b.consumers.push(consumer) }
+            moved = true
+        }
+        if !moved { break }
+    }
+}
+
+priv fn has_one_active(q: Queue) -> bool { q.arguments.get_view("x-single-active-consumer") is .Some(.Bool(true)) }
+
+priv fn text_in(t: amqp.Table, name: str) -> Option<str> { if t.get_view(name) is .Some(.Str(text)) { .Some(text.clone()) } else { .None } }
+
+priv fn Broker.next_consumer(b: Broker, q: Queue) -> Option<u64> {
+    let single = has_one_active(q)
+    for i in 0..b.consumers.len() {
+        if b.consumers[i].queue != q.name { continue }
+        if b.has_room(b.consumers[i]) { return .Some(i) }
+        if single { return .None }
+    }
+    .None
+}
+
+priv fn Broker.has_room(b: Broker, c: Consumer) -> bool {
+    if c.no_ack { return true }
+    let at = b.channels.find_index { ch => ch.line == c.line && ch.id == c.channel }
+    let .Some(i) = at else { return false }
+    let mine = b.channels[i].unacked.count { u => u.consumer == c.tag }
+    let all = b.channels[i].prefetch_all
+    (c.prefetch == 0 || mine < c.prefetch) && (all == 0 || b.channels[i].unacked.count({ u => !u.consumer.is_empty() }) < all)
+}
+
+priv fn Broker.hand_over(mut b: Broker, c: Consumer, message: Message) {
+    let at = b.channels.find_index { ch => ch.line == c.line && ch.id == c.channel }
+    let .Some(i) = at else { return }
+    b.channels[i].delivered += 1
+    let tag = b.channels[i].delivered
+    let m = amqp.internal.wire.Method.Deliver {
+        consumer_tag: c.tag.clone(), delivery_tag: tag, redelivered: message.redelivered, exchange: message.exchange.clone(), routing_key: message.routing_key.clone(),
+    }
+    b.say_message(c.line, c.channel, m, message)
+    if !c.no_ack { b.channels[i].unacked.push(Unacked { tag, queue: c.queue.clone(), consumer: c.tag.clone(), message: message.clone() }) }
+}
+
+priv fn Broker.answer_get(mut b: Broker, at: u64, queue: str, no_ack: bool) fails { Refusal } {
+    let line = b.channels[at].line
+    let id = b.channels[at].id
+    let q = b.need_queue(line, queue, 60, 70)?
+    if b.queues[q].ready.is_empty() { return b.say(line, id, .GetEmpty) }
+    let .Some(message) = b.queues[q].ready.pop_front() else { return }
+    b.channels[at].delivered += 1
+    let tag = b.channels[at].delivered
+    let m = amqp.internal.wire.Method.GetOk {
+        delivery_tag: tag, redelivered: message.redelivered, exchange: message.exchange.clone(), routing_key: message.routing_key.clone(),
+        message_count: b.queues[q].ready.len().to_u32(),
+    }
+    b.say_message(line, id, m, message)
+    if !no_ack { b.channels[at].unacked.push(Unacked { tag, queue: queue.clone(), consumer: "", message }) }
+}
+
+/// Takes messages off the list of those that wait for an answer.
+priv fn Broker.take_unacked(mut b: Broker, at: u64, tag: u64, multiple: bool, method: u16) -> Vec<Unacked> fails { Refusal } {
+    let hit = [u.clone() for u in b.channels[at].unacked if u.tag == tag || (multiple && (tag == 0 || u.tag < tag))]
+    if hit.is_empty() && !(multiple && tag == 0) { fail refuse(406, "PRECONDITION_FAILED - unknown delivery tag $tag", 60, method) }
+    let rest = [u.clone() for u in b.channels[at].unacked if !(u.tag == tag || (multiple && (tag == 0 || u.tag < tag)))]
+    b.channels[at].unacked = rest
+    hit
+}
+
+priv fn Broker.turn_down(mut b: Broker, at: u64, tag: u64, multiple: bool, requeue: bool, method: u16) fails { Refusal } {
+    for u in b.take_unacked(at, tag, multiple, method)? { if requeue { b.put_back(u) } else { b.bury(u) } }
+}
+
+/// Sends a refused message to the dead-letter exchange of its queue, if it has one.
+priv fn Broker.bury(mut b: Broker, u: Unacked) {
+    let .Some(q) = b.queue_at(u.queue) else { return }
+    let .Some(to) = text_in(b.queues[q].arguments, "x-dead-letter-exchange") else { return }
+    let key = text_in(b.queues[q].arguments, "x-dead-letter-routing-key") ?? u.message.routing_key.clone()
+    let deaths: Vec<amqp.Value> = if u.message.properties.headers.get_view("x-death") is .Some(.Array(old)) { old.clone() } else { [] }
+    let count: i64 = 1
+    let rest: Vec<amqp.Value> = []
+    for death in deaths {
+        let same = if death is .Table(t) { text_in(t, "queue") == .Some(u.queue.clone()) && text_in(t, "reason") == .Some("rejected") } else { false }
+        if same && death is .Table(t) { count += (if t.get_view("count") is .Some(n) { n.as_i64() ?? 0 } else { 0 }) } else { rest.push(death.clone()) }
+    }
+    let keys: Vec<str> = [u.message.routing_key.clone()]
+    let all: Vec<amqp.Value> = [.Table(amqp.Table.new().with("count", count).with("reason", "rejected").with("queue", u.queue).with("exchange", u.message.exchange).with("routing-keys", keys))]
+    all.append_move(move rest)
+    let message = u.message.clone()
+    message.properties.headers.insert("x-death", amqp.Value.Array(all))
+    b.counter += 1
+    let _ = b.route(Message { number: b.counter, exchange: to, routing_key: key, redelivered: false, ..message })
+}

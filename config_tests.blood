@@ -1,0 +1,49 @@
+/// Reading addresses.
+namespace amqp.tests
+
+priv fn from(url: str) -> amqp.Config fails { amqp.Error } { amqp.Config.from_url(url)? }
+
+test "an address fills in what it names, and leaves the defaults" {
+    assert from("amqp://")? == amqp.Config {}
+    assert from("amqp://rabbit")? == amqp.Config { host: "rabbit" }
+    assert from("amqps://rabbit")? == amqp.Config { host: "rabbit", tls: true, port: 5671 }
+    assert from("amqp://ann:s3cret@Rabbit.example:5673/shop")?
+        == amqp.Config { host: "rabbit.example", port: 5673, username: "ann", password: "s3cret", vhost: "shop" }
+    assert from("amqp://[::1]:5673")? == amqp.Config { host: "::1", port: 5673 }
+}
+
+test "the virtual host is / unless the address names another" {
+    assert from("amqp://h")?.vhost == "/" && from("amqp://h/")?.vhost == "/" && from("amqp://h/%2F")?.vhost == "/" && from("amqp://h/%2fa")?.vhost == "/a"
+    assert from("amqp://h/?heartbeat=5")? == amqp.Config { host: "h", heartbeat: 5 }
+}
+
+test "percent-encoding is undone" {
+    let c = from("amqp://a%40b:p%3Aw%2F%3f%25@h/v%20w")?
+    assert (c.username, c.password, c.vhost) == ("a@b", "p:w/?%", "v w")
+}
+
+test "options are read" {
+    let c = from("amqps://h?heartbeat=10&connection_timeout=5000&channel_max=9&frame_max=8192&cacertfile=%2Fca.pem&verify=verify_peer&auth_mechanism=PLAIN")?
+    assert c == amqp.Config {
+        host: "h", port: 5671, tls: true, heartbeat: 10, connection_timeout_ms: 5000, channel_max: 9, frame_max: 8192, tls_ca_file: "/ca.pem",
+    }
+}
+
+test "mistakes are refused, and never quoted" {
+    let wrong: Vec<str> = [
+        "", "http://h", "amqp:/h", "AMQP://h", "amqp://u:SECRET@h:port", "amqp://u:SECRET@h:0", "amqp://u:SECRET@h:70000", "amqp://u:SEC/RET@h", "amqp://u:SEC?RET@h",
+        "amqp://u:SEC@RET@h", "amqp://u:SEC:RET@h", "amqp://u:SECRET%@h", "amqp://u:SECRET%zz@h", "amqp://u:SECRET%ff@h", "amqp://[SECRET]", "amqp://[::1",
+        "amqp://[::1]SECRET", "amqp://h?SECRET", "amqp://h?SECRET=1", "amqp://h?heartbeat=SECRET", "amqp://h?heartbeat=65536", "amqp://h?frame_max=100",
+        "amqp://h?channel_max=0", "amqp://h?heartbeat=1&heartbeat=2", "amqp://h?cacertfile=SECRET", "amqps://h?verify=verify_none", "amqps://h?certfile=SECRET",
+        "amqps://h?auth_mechanism=external", "amqp://u:SECRET%00@h", "amqp://h?connection_timeout=0",
+    ]
+    for url in wrong {
+        let read = try amqp.Config.from_url(url)
+        assert read is .Err(.Config(_))
+        if read is .Err(e) { assert !"$e".contains("SEC") }
+    }
+}
+
+test "printing the settings hides the password" {
+    assert !"${from("amqp://u:SECRET@h")?}".contains("SECRET")
+}

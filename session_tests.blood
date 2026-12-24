@@ -1,0 +1,101 @@
+/// Corners of a session that a well-behaved server never shows.
+namespace amqp.tests
+
+priv fn from_server(channel: u16, m: amqp.internal.wire.Method) -> Vec<u8> fails { amqp.Error } {
+    let out = std.bytes.Bytes.new()
+    amqp.internal.wire.write_method(mut out, channel, m, 4096)?
+    out.into_vec()
+}
+
+priv fn protocol_error(mut s: amqp.internal.session.Session, bytes: Vec<u8>) -> bool { (try s.receive(bytes)) is .Err(.Protocol(_)) }
+
+test "a late answer to closing a channel frees its number" {
+    let (s, first, _) = busy_session()?
+    assert s.close_channel(1, first, .Closed("the channel is closed"))
+    // Nobody waits for the server any more.
+    s.free_channel(1, first)
+    assert s.new_channel(20)? == 3
+    let _ = s.receive(from_server(1, .ChannelCloseOk)?)?
+    assert s.new_channel(21)? == 1
+}
+
+test "answers that nobody asked for end the connection" {
+    let odd: Vec<amqp.internal.wire.Method> = [.QosOk, .GetEmpty, .ConsumeOk { consumer_tag: "c9" }, .GetOk { delivery_tag: 1, redelivered: false, exchange: "", routing_key: "", message_count: 0 }, .Ack { delivery_tag: 1, multiple: false }]
+    for m in odd {
+        let (s, _, _) = busy_session()?
+        assert protocol_error(mut s, from_server(1, m)?)
+    }
+    // Confirms for messages that were never sent, and a channel that isn't open.
+    for (channel, tag) in [(2u16, 6u64), (2, 0), (2, std.u64.MAX), (7, 1)] {
+        let (s, _, second) = busy_session()?
+        assert protocol_error(mut s, from_server(channel, .Ack { delivery_tag: tag, multiple: false })?)
+        // What has to be sent again is still known.
+        assert s.unconfirmed(2, second) == [1, 2, 3, 4, 5]
+    }
+}
+
+test "messages must fit together" {
+    let deliver = amqp.internal.wire.Method.Deliver { consumer_tag: "c1", delivery_tag: 1, redelivered: false, exchange: "", routing_key: "q" }
+    let whole = std.bytes.Bytes.new()
+    amqp.internal.wire.write_message(mut whole, 1, deliver, amqp.Properties {}, "body", 4096)?
+    let .Some(method) = amqp.internal.wire.next_frame(whole, 0, 4096)? else { fail amqp.Error.Protocol("no method") }
+    let .Some(header) = amqp.internal.wire.next_frame(whole, method.end(), 4096)? else { fail amqp.Error.Protocol("no header") }
+    let (m, h, b) = (whole.view_range(0, method.end()).to_vec(), whole.view_range(method.end(), header.end()).to_vec(), whole.view_range(header.end(), whole.len()).to_vec())
+    // In the wrong order, twice, or too long.
+    for parts in [[h.clone(), b.clone()], [m.clone(), b.clone()], [m.clone(), m.clone()], [[], b.clone()]] {
+        let (s, _, _) = busy_session()?
+        let bytes: Vec<u8> = []
+        for part in parts { for x in part { bytes.push(x) } }
+        assert protocol_error(mut s, bytes)
+    }
+    // Larger than allowed: the limit counts before the body arrives.
+    let (s, _, _) = busy_session()?
+    let large = std.bytes.Bytes.new()
+    let body: Vec<u8> = [0u8 for _ in 0..10_001]
+    amqp.internal.wire.write_message(mut large, 1, deliver, amqp.Properties {}, body, 4096)?
+    assert (try s.receive(large.view_range(0, 200))) is .Err(.Protocol(why)) && why.contains("max_message_size")
+}
+
+test "a paused channel answers, and refuses messages until it may go on" {
+    let (s, _, _) = busy_session()?
+    let _ = s.receive(from_server(2, .Flow { active: false })?)?
+    assert s.refuses(2).is_some() && s.refuses(1).is_none()
+    let _ = s.receive(from_server(2, .Flow { active: true })?)?
+    assert s.refuses(2).is_none()
+}
+
+test "confirms may come out of order" {
+    let (s, _, second) = busy_session()?
+    let _ = s.receive(from_server(2, .Ack { delivery_tag: 4, multiple: false })?)?
+    let _ = s.receive(from_server(2, .Nack { delivery_tag: 2, multiple: false, requeue: false })?)?
+    assert s.unconfirmed(2, second) == [1, 3, 5] && s.is_confirmed(2, 4) && !s.is_confirmed_up_to(2, 2)
+    let _ = s.receive(from_server(2, .Ack { delivery_tag: 4, multiple: true })?)?
+    assert s.unconfirmed(2, second) == [5] && s.is_confirmed_up_to(2, 4) && s.take_nacked(2, 0, 5) == [2]
+    // 0 stands for all.
+    let _ = s.receive(from_server(2, .Nack { delivery_tag: 0, multiple: true, requeue: false })?)?
+    assert s.unconfirmed(2, second).is_empty() && s.take_nacked(2, 0, 5) == [5]
+}
+
+test "confirm numbering starts at the select frame, even with simultaneous publishing" {
+    let (s, first, _) = busy_session()?
+    let publish = amqp.internal.wire.Method.Publish { exchange: "", routing_key: "q", mandatory: false }
+    assert s.ask(1, first, .ConfirmSelect)?
+    assert s.publish(1, first, publish, amqp.Properties {}, "before select-ok")? == 1
+    let _ = s.receive(from_server(1, .ConfirmSelectOk)?)?
+    let _ = s.take_answer(1, first)?
+    assert s.publish(1, first, publish, amqp.Properties {}, "after select-ok")? == 2
+    let _ = s.receive(from_server(1, .Ack { delivery_tag: 1, multiple: false })?)?
+    assert s.unconfirmed(1, first) == [2]
+    let _ = s.receive(from_server(1, .Ack { delivery_tag: 2, multiple: false })?)?
+    assert s.unconfirmed(1, first).is_empty()
+}
+
+test "an evicted refusal cannot turn into a successful confirm" {
+    let (s, _, second) = busy_session()?
+    let publish = amqp.internal.wire.Method.Publish { exchange: "", routing_key: "q", mandatory: false }
+    for _ in 5..4097 { let _ = s.publish(2, second, publish, amqp.Properties {}, "")? }
+    let _ = s.receive(from_server(2, .Nack { delivery_tag: 4097, multiple: true, requeue: false })?)?
+    assert s.take_nacked(2, 0, 4097).len() == 4097
+    assert (try s.confirm_result(2, second, 1, false)) is .Err(.Argument(_))
+    assert (try s.confirm_result(2, second, 2, false)) is .Err(.Nacked(_))
+}

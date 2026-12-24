@@ -1,0 +1,199 @@
+/// Everything that reads data from the server or the user, fed with generated and damaged input.
+namespace amqp.tests
+
+priv fn bytes_of(mut random: std.Tape, most: u64) -> Vec<u8> { [random.draw<u8>() for _ in 0..random.pick(most + 1)] }
+
+fn damage(mut random: std.Tape, mut bytes: Vec<u8>) {
+    for _ in 0..random.pick(4) + 1 {
+        if bytes.is_empty() { return }
+        let at = random.pick(bytes.len())
+        match random.pick(4) {
+            0 => bytes.truncate(at),
+            1 => bytes.push(random.draw<u8>()),
+            2 => { bytes[at] = random.pick(8).to_u8() },
+            _ => { bytes[at] = random.draw<u8>() },
+        }
+    }
+}
+
+priv fn some_name(mut random: std.Tape) -> str { ["", "a", "key", "c1", "c2", "x-death", "é", "a longer name than fits inline"][random.pick(8)].clone() }
+
+priv fn some_value(mut random: std.Tape, depth: u64) -> amqp.Value {
+    match random.pick(if depth > 3 { 15 } else { 17 }) {
+        0 => .Null,
+        1 => .Bool(random.pick(2) == 1),
+        2 => .I8(random.draw<i8>()),
+        3 => .U8(random.draw<u8>()),
+        4 => .I16(random.draw<i16>()),
+        5 => .U16(random.draw<u16>()),
+        6 => .I32(random.draw<i32>()),
+        7 => .U32(random.draw<u32>()),
+        8 => .I64(random.draw<i64>()),
+        9 => .F32(random.pick(1000).to_f64().to_f32()),
+        10 => .F64(random.pick(1000).to_f64() / 8.0),
+        11 => .Decimal(amqp.Decimal { scale: random.draw<u8>(), value: random.draw<i32>() }),
+        12 => .Str(some_name(mut random)),
+        13 => .Bytes(bytes_of(mut random, 9)),
+        14 => .Timestamp(random.draw<u64>()),
+        15 => .Array([some_value(mut random, depth + 1) for _ in 0..random.pick(4)]),
+        _ => .Table(some_table(mut random, depth + 1)),
+    }
+}
+
+priv fn some_table(mut random: std.Tape, depth: u64) -> amqp.Table {
+    amqp.Table.from_fields([amqp.Field { name: some_name(mut random), value: some_value(mut random, depth) } for _ in 0..random.pick(5)])
+}
+
+priv fn some_properties(mut random: std.Tape) -> amqp.Properties {
+    let p = amqp.Properties { headers: some_table(mut random, 0) }
+    if random.pick(2) == 1 { p.content_type = .Some(some_name(mut random)) }
+    if random.pick(2) == 1 { p.priority = .Some(random.draw<u8>()) }
+    if random.pick(2) == 1 { p.delivery_mode = .Some(if random.pick(2) == 1 { .Persistent } else { .Transient }) }
+    if random.pick(2) == 1 { p.timestamp = .Some(random.draw<u64>()) }
+    if random.pick(2) == 1 { p.app_id = .Some(some_name(mut random)) }
+    p
+}
+
+test "any properties read back as they were written" (seed: u64, mut random: std.Tape) {
+    let p = some_properties(mut random)
+    let out = std.bytes.Bytes.new()
+    amqp.internal.wire.write_message(mut out, 1, .GetEmpty, p, "", MOST)?
+    let .Some(first) = amqp.internal.wire.next_frame(out, 0, MOST)? else { fail amqp.Error.Protocol("no method") }
+    let .Some(second) = amqp.internal.wire.next_frame(out, first.end(), MOST)? else { fail amqp.Error.Protocol("no header") }
+    let (_, read) = amqp.internal.wire.read_header(out.view_range(second.from, second.to))?
+    assert read == p
+}
+
+test "random bytes are refused or read, never a trap" (seed: u64, mut random: std.Tape) {
+    let bytes = bytes_of(mut random, 60)
+    let frame = try amqp.internal.wire.next_frame(bytes, 0, 4096)
+    assert frame is .Ok(_) | .Err(.Protocol(_))
+    let head: Vec<u8> = [0, [10u8, 20, 40, 50, 60, 85, 90, 1][random.pick(8)], 0, [10u8, 11, 20, 21, 30, 31, 40, 41, 50, 51, 60, 70, 71, 80, 120, 7][random.pick(16)]]
+    let rest = bytes.clone()
+    head.append_move(move rest)
+    let method = try amqp.internal.wire.read_method(head)
+    assert method is .Ok(_) | .Err(.Protocol(_))
+    let content: Vec<u8> = [0, 60, 0, 0, 0, 0, 0, 0, 0, 0, 0, 5]
+    content.append_move(move bytes)
+    let header = try amqp.internal.wire.read_header(content)
+    assert header is .Ok(_) | .Err(.Protocol(_))
+}
+
+/// A session with two channels: the first consumes as `c1`, and the second publishes with confirms.
+priv fn busy_session() -> (amqp.internal.session.Session, u64, u64) fails { amqp.Error } {
+    let s = amqp.internal.session.Session.new(amqp.internal.session.Limits { frame_max: 4096, channel_max: 10, max_message_size: 10_000 })
+    let (first, second) = (11u64, 12u64)
+    let _ = s.new_channel(first)?
+    let _ = s.new_channel(second)?
+    let consume = amqp.internal.wire.Method.Consume { queue: "q", consumer_tag: "c1", no_ack: false, exclusive: false, arguments: amqp.Table.new() }
+    let _ = s.ask(1, first, consume)?
+    let _ = s.ask(2, second, .ConfirmSelect)?
+    let hello = std.bytes.Bytes.new()
+    amqp.internal.wire.write_method(mut hello, 1, .ConsumeOk { consumer_tag: "c1" }, 4096)?
+    amqp.internal.wire.write_method(mut hello, 2, .ConfirmSelectOk, 4096)?
+    let _ = s.receive(hello)?
+    let _ = s.take_answer(1, first)?
+    let _ = s.take_answer(2, second)?
+    for _ in 0..5 { let _ = s.publish(2, second, .Publish { exchange: "", routing_key: "q", mandatory: true }, amqp.Properties {}, "x")? }
+    (s, first, second)
+}
+
+/// What a server might say to [[busy_session]], in a sensible or a senseless order.
+priv fn some_speech(mut random: std.Tape) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    for _ in 0..random.pick(8) + 1 {
+        let channel = random.pick(4).to_u16()
+        let tag = random.pick(8)
+        let body = bytes_of(mut random, 40)
+        let why = amqp.CloseReason { code: 404, text: "NOT_FOUND", class_id: 50, method_id: 10 }
+        let method: amqp.internal.wire.Method = match random.pick(16) {
+            0 | 1 | 2 | 3 => {
+                let m = amqp.internal.wire.Method.Deliver { consumer_tag: "c1", delivery_tag: tag, redelivered: false, exchange: "", routing_key: "q" }
+                amqp.internal.wire.write_message(mut out, 1, m, some_properties(mut random), body, 4096) ?? ()
+                continue
+            },
+            4 => {
+                let m = amqp.internal.wire.Method.Return { code: 312, text: "NO_ROUTE", exchange: "", routing_key: "q" }
+                amqp.internal.wire.write_message(mut out, 2, m, some_properties(mut random), body, 4096) ?? ()
+                continue
+            },
+            5 => .Ack { delivery_tag: tag, multiple: random.pick(2) == 1 },
+            6 => .Nack { delivery_tag: tag, multiple: random.pick(2) == 1, requeue: false },
+            7 => .Cancel { consumer_tag: "c1", nowait: random.pick(2) == 1 },
+            8 => .Flow { active: random.pick(2) == 1 },
+            9 => .ChannelClose(why),
+            10 => .Close(why),
+            11 => .Blocked { reason: "memory" },
+            12 => .Unblocked,
+            13 => .QueueDeclareOk { queue: "q", message_count: 1, consumer_count: 1 },
+            14 => .GetOk { delivery_tag: tag, redelivered: false, exchange: "", routing_key: "q", message_count: 1 },
+            _ => {
+                amqp.internal.wire.write_heartbeat(mut out)
+                continue
+            },
+        }
+        amqp.internal.wire.write_method(mut out, channel, method, 4096) ?? ()
+    }
+    out.into_vec()
+}
+
+/// Everything that can be asked about a session, as text. Also checks what must always hold.
+priv fn drain(mut s: amqp.internal.session.Session, first: u64, second: u64) -> str needs { std.test.Asserts } {
+    let said = ""
+    for _ in 0..40 {
+        let next = try s.next_event(1, first)
+        said.push("$next\n")
+        if !(next is .Ok(.Some(_))) { break }
+    }
+    said.push("${s.take_returns(2, second)} ${s.unconfirmed(2, second)} ${s.last_published(2, second)} ${s.take_nacked(2, 0, 99)} ${s.blocked}")
+    assert s.last_published(2, second) == 5
+    s.free_channel(1, first)
+    s.free_channel(2, second)
+    // Every message was given back its weight.
+    assert s.held == 0
+    said
+}
+
+test "whatever a server says, a session stays in order" (seed: u64, mut random: std.Tape) {
+    let (s, first, second) = busy_session()?
+    let speech = some_speech(mut random)
+    if random.pick(2) == 1 { damage(mut random, mut speech) }
+    let went = try s.receive(speech)
+    assert went is .Ok(_) | .Err(.Protocol(_))
+    if went is .Err(e) { s.end(e) }
+    let _ = drain(mut s, first, second)
+}
+
+test "it doesn't matter how the bytes are cut" (seed: u64, mut random: std.Tape) {
+    let speech = some_speech(mut random)
+    let (whole, a, b) = busy_session()?
+    let all = try whole.receive(speech)
+    let (parts, c, d) = busy_session()?
+    let rx = std.bytes.Bytes.new()
+    let failed = false
+    let at: u64 = 0
+    while at < speech.len() && !failed {
+        let to = std.num.min(at + random.pick(30) + 1, speech.len())
+        rx.push_bytes(speech[at..to])
+        at = to
+        match (try parts.receive(rx)) {
+            .Ok(n) => rx.consume(n),
+            .Err(_) => failed = true,
+        }
+    }
+    assert failed == (all is .Err(_))
+    if !failed { assert drain(mut whole, a, b) == drain(mut parts, c, d) }
+}
+
+test "an address is refused or read, and never quoted" (seed: u64, mut random: std.Tape) {
+    let pieces: Vec<str> = [
+        "amqp://", "amqps://", "SECRET", ":", "@", "/", "?", "&", "=", "%", "%41", "%2F", "[::1]", "h", "5672", "99999", "heartbeat=", "frame_max=", "verify=", "cacertfile=", "é", " ", "\0",
+    ]
+    let text = "amqp://u:SECRET@h"
+    if random.pick(3) == 0 { text = "" }
+    for _ in 0..random.pick(12) { text.push(pieces[random.pick(pieces.len())]) }
+    match (try amqp.Config.from_url(text)) {
+        .Ok(c) => { assert !"$c".contains("password: SECRET") },
+        .Err(e) => { assert !"$e".contains("SECRET") },
+    }
+}

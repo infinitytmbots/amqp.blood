@@ -1,0 +1,65 @@
+/// Connecting again after a failure.
+namespace amqp
+
+/// How long [[with_recovery]] waits before it connects again.
+@derive(Copy, Eq, Show)
+pub struct Recovery {
+    /// The first wait. Each one after it is twice as long, give or take a fifth, so that not all
+    /// clients of a restarted server come back at once.
+    pub initial_delay_ms: u64 = 100,
+    /// The longest wait. A connection that held for longer than this starts over with the shortest one.
+    pub max_delay_ms: u64 = 30_000,
+    /// How many times in a row to try again before giving up. `.None` means forever.
+    pub max_retries: Option<u64> = .None,
+}
+
+/// Connects, runs `session` with the connection, and does both again when the connection is lost.
+///
+/// `session` declares, binds and consumes everything it needs, and works until it is done or a call
+/// fails. After a failure nothing is left of its channels and consumers, so it simply starts from the
+/// top. The server delivers messages again that weren't acknowledged.
+///
+/// ```blood
+/// amqp.with_recovery(config, amqp.Recovery {}, { why, delay_ms => note(why, delay_ms) }) { connection => try work(connection) }?
+/// ```
+///
+/// `on_retry` hears why the connection was lost or couldn't be opened, and after how many
+/// milliseconds the next attempt starts. Returns what `session` returns with `.Ok`. Fails with errors
+/// that a new connection can't repair, such as a wrong password or a mistake on a channel: see
+/// [[Error.is_recoverable]].
+@inline
+pub fn with_recovery<T>(config: Config, recovery: Recovery, on_retry: |Error, u64| -> () from { on_retry }, session: |Connection| -> Result<T, Error> from { session } fails E) -> T needs { Io } fails { Error, E } {
+    let tries: u64 = 0
+    loop {
+        let started = std.sys.Clock.now()
+        let ended: Result<T, Error> = match move (try Connection.connect_with(config)) {
+            .Ok(connection) => {
+                defer connection.close()
+                session(connection)?
+            },
+            .Err(e) => .Err(e),
+        }
+        match move ended {
+            .Ok(value) => break value,
+            .Err(why) => {
+                if std.sys.Clock.now() - started > recovery.max_delay_ms.saturating_mul(1_000_000) { tries = 0 }
+                let delay_ms = internal.backoff.next_delay(recovery, tries, why)?
+                tries += 1
+                on_retry(why, delay_ms)
+                internal.backoff.rest(delay_ms)?
+            },
+        }
+    }
+}
+
+/// True if starting over with a new connection may help: this one was lost, couldn't be opened or
+/// didn't answer in time, or the server cancelled a consumer.
+pub fn Error.is_recoverable(e: Error) -> bool {
+    match e {
+        .Network { .. } | .Timeout { .. } | .ConsumerCancelled(_) => true,
+        // It was closed by an operator or a shutdown, ran out of something, or had an internal error.
+        // All other codes say that this side did something wrong, and would do so again.
+        .ConnectionClosed(why) => why.code == 320 || why.code == 506 || why.code == 541,
+        _ => false,
+    }
+}

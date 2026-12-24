@@ -1,0 +1,629 @@
+/// What a connection knows after login: its channels, what they wait for, and what has arrived.
+///
+/// Bytes from the server go in with [[Session.receive]], and frames to send collect in `out`. No I/O
+/// happens here, so all of it can be tested without a server.
+namespace amqp.internal.session
+
+/// What was agreed on at login.
+@derive(Copy)
+pub struct Limits {
+    /// The largest whole frame, both ways.
+    pub frame_max: u64,
+    pub channel_max: u64,
+    /// The largest message to accept.
+    pub max_message_size: u64,
+}
+
+pub struct Session {
+    pub limits: Limits,
+    /// By number. Number 0 is the connection itself.
+    pub channels: Vec<Slot> = [Slot {}],
+    /// Frames to send.
+    pub out: std.bytes.Bytes = std.bytes.Bytes.new(),
+    /// Why the server takes no messages for now.
+    pub blocked: Option<str> = .None,
+    pub events: std.VecDeque<amqp.ConnectionEvent> = std.VecDeque.new(),
+    /// Why the connection is over.
+    pub ended: Option<amqp.Error> = .None,
+    /// About how much memory the messages take that nobody has fetched yet.
+    pub held: u64 = 0,
+}
+
+@derive(Copy, Eq)
+pub enum Phase {
+    Free,
+    Open,
+    /// This side has asked to close it, and the server hasn't answered yet.
+    Closing,
+    /// Closed on both sides, but its number isn't free yet.
+    Closed,
+}
+
+/// One channel.
+pub struct Slot {
+    pub phase: Phase = .Free,
+    /// Tells this channel from all others of the process. 0 once its handle is gone. Messages carry it, so that one from before a
+    /// reconnect can't be acknowledged by mistake.
+    pub serial: u64 = 0,
+    /// Why it can't be used any more.
+    pub closed: Option<amqp.Error> = .None,
+    /// The server may ask a channel to stop publishing.
+    pub paused: bool = false,
+    pub call: Call = .Idle,
+    /// Whether the consumer being started needs no acknowledgements.
+    pub no_ack: bool = false,
+    pub partial: Option<Partial> = .None,
+    pub consumers: Vec<ConsumerState> = [],
+    priv last_consumer: u64 = 0,
+    pub returns: Vec<amqp.Return> = [],
+    pub confirms: Option<Confirms> = .None,
+}
+
+/// The one call that may be waiting for an answer.
+pub enum Call {
+    Idle,
+    /// The method that answers it, as class and number in one.
+    Asked { answer: u32 },
+    Answered(amqp.internal.wire.Method),
+    /// The handle must name the exact subscription started by this call.
+    Consuming { tag: str, generation: u64 },
+    /// A message, for `basic.get`.
+    Got(amqp.Delivery),
+}
+
+/// A message that hasn't arrived in full.
+pub struct Partial {
+    pub method: amqp.internal.wire.Method,
+    /// Known once the header has arrived.
+    pub size: Option<u64> = .None,
+    pub properties: amqp.Properties = amqp.Properties {},
+    pub body: std.bytes.Bytes = std.bytes.Bytes.new(),
+}
+
+@derive(Copy, Eq)
+pub enum End { None, ByClient, ByServer }
+
+pub struct ConsumerState {
+    pub generation: u64,
+    pub tag: str,
+    pub no_ack: bool,
+    pub waiting: std.VecDeque<amqp.Delivery>,
+    /// Who cancelled it.
+    pub end: End,
+}
+
+/// Which published messages the server has answered for.
+pub struct Confirms {
+    /// The number of the next message.
+    pub next: u64 = 1,
+    /// Everything below is settled.
+    pub base: u64 = 1,
+    /// Settled numbers from `base` up.
+    pub early: Set<u64> = Set.new(),
+    /// Refused messages that nobody has asked about yet.
+    pub nacked: Vec<u64> = [],
+    /// Keep per-message failures after a waiter has consumed the notification.
+    priv reported: std.OrderedMap<u64, bool> = std.OrderedMap.new(),
+    priv expired_through: u64 = 0,
+}
+
+/// Above this, a body's memory grows with the data that arrives, not with the size the server claims.
+priv const TRUSTED_SIZE: u64 = 1_048_576
+priv const MAX_EVENTS: u64 = 16
+
+priv const GET_OK: u32 = 0x3C_0047
+priv const EXCHANGE_UNBIND: u32 = 0x28_0028
+priv const EXCHANGE_UNBIND_OK: u32 = 0x28_0033
+
+pub fn Session.new(limits: Limits) -> Session { Session { limits } }
+
+priv fn bad(why: str) -> amqp.Error { .Protocol(why.clone()) }
+
+// ---- What arrives ----
+
+/// Takes in every whole frame of `bytes`, and returns how many bytes that was.
+pub fn Session.receive(mut s: Session, bytes: [u8]) -> u64 fails { amqp.Error } {
+    let at: u64 = 0
+    while s.ended is .None {
+        let .Some(f) = amqp.internal.wire.next_frame(bytes, at, s.limits.frame_max)? else { break }
+        s.take_frame(f, bytes[f.from..f.to])?
+        at = f.end()
+    }
+    at
+}
+
+priv fn Session.take_frame(mut s: Session, f: amqp.internal.wire.Frame, payload: [u8]) fails { amqp.Error } {
+    if f.kind == amqp.internal.wire.FRAME_HEARTBEAT { return }
+    if f.channel == 0 {
+        if f.kind != amqp.internal.wire.FRAME_METHOD { fail bad("a message outside of any channel") }
+        return s.take_connection_method(amqp.internal.wire.read_method(payload)?)?
+    }
+    let id = f.channel.to_u64()
+    if id >= s.channels.len() || s.channels[id].phase is .Free | .Closed { fail bad("a frame for channel $id, which isn't open") }
+    match f.kind {
+        amqp.internal.wire.FRAME_METHOD => s.take_method(id, std.bytes.load_u32_be(payload_head(payload)?, 0), amqp.internal.wire.read_method(payload)?)?,
+        amqp.internal.wire.FRAME_HEADER => s.take_header(id, payload)?,
+        _ => s.take_body(id, payload)?,
+    }
+}
+
+priv fn payload_head(payload: [u8]) -> [u8] fails { amqp.Error } {
+    if payload.len() < 4 { fail bad("a frame is cut short") }
+    payload[0..4]
+}
+
+priv fn Session.take_connection_method(mut s: Session, move m: amqp.internal.wire.Method) fails { amqp.Error } {
+    match move m {
+        .Close(why) => {
+            s.send(0, .CloseOk)
+            s.ended = .Some(.ConnectionClosed(why))
+        },
+        .CloseOk => s.ended = .Some(.Closed("the connection is closed")),
+        .Blocked { reason } => {
+            s.note(.Blocked { reason: reason.clone() })
+            s.blocked = .Some(reason)
+        },
+        .Unblocked => {
+            s.note(.Unblocked)
+            s.blocked = .None
+        },
+        _ => fail bad("an answer that nobody asked for"),
+    }
+}
+
+/// Keeps the latest events for whoever asks.
+priv fn Session.note(mut s: Session, move event: amqp.ConnectionEvent) {
+    if s.events.len() >= MAX_EVENTS { let _ = s.events.pop_front() }
+    s.events.push_back(event)
+}
+
+/// Queues a method that can't be too long for a frame.
+priv fn Session.send(mut s: Session, id: u64, m: amqp.internal.wire.Method) {
+    amqp.internal.wire.write_method(mut s.out, id.to_u16(), m, s.limits.frame_max) ?? ()
+}
+
+priv fn Session.take_method(mut s: Session, id: u64, number: u32, move m: amqp.internal.wire.Method) fails { amqp.Error } {
+    // After asking to close a channel, only the end of it matters.
+    if s.channels[id].phase is .Closing {
+        match move m {
+            .ChannelClose(_) => s.send(id, .ChannelCloseOk),
+            // If nobody waited for this any more, the number is free now.
+            .ChannelCloseOk => s.channels[id].phase = if s.channels[id].serial == 0 { .Free } else { .Closed },
+            _ => (),
+        }
+        return
+    }
+    if s.channels[id].partial is .Some(_) { fail bad("a message without its body") }
+    let getting = s.channels[id].call is .Asked { answer: GET_OK }
+    if m is .GetEmpty && getting {
+        s.channels[id].call = .Answered(m)
+        return
+    }
+    let announces = match m {
+        .Deliver { .. } | .Return { .. } => true,
+        .GetOk { .. } => getting,
+        _ => false,
+    }
+    if announces {
+        s.channels[id].partial = .Some(Partial { method: m })
+        return
+    }
+    match move m {
+        .Ack { delivery_tag, multiple } => s.settle(id, delivery_tag, multiple, false)?,
+        .Nack { delivery_tag, multiple, .. } => s.settle(id, delivery_tag, multiple, true)?,
+        .Cancel { consumer_tag, nowait } => {
+            s.end_consumer(id, consumer_tag, .ByServer)
+            if !nowait { s.send(id, .CancelOk { consumer_tag }) }
+        },
+        .Flow { active } => {
+            s.channels[id].paused = !active
+            s.send(id, .FlowOk { active })
+        },
+        .ChannelClose(why) => {
+            s.send(id, .ChannelCloseOk)
+            s.channels[id].phase = .Closed
+            s.shut(id, .ChannelClosed(why))
+        },
+        other => {
+            let awaited = if s.channels[id].call is .Asked { answer } { answer == number } else { false }
+            if !awaited { fail bad("an answer that nobody asked for") }
+            // Messages can follow right behind these, so they count at once.
+            if other is .ConsumeOk { consumer_tag } {
+                let generation = s.start_consumer(id, consumer_tag)?
+                s.channels[id].call = .Consuming { tag: consumer_tag.clone(), generation }
+                return
+            }
+            if other is .CancelOk { consumer_tag } { s.end_consumer(id, consumer_tag, .ByClient) }
+            s.channels[id].call = .Answered(other)
+        },
+    }
+}
+
+priv fn Session.take_header(mut s: Session, id: u64, payload: [u8]) fails { amqp.Error } {
+    if s.channels[id].phase is .Closing { return }
+    let (size, properties) = amqp.internal.wire.read_header(payload)?
+    let .Some(partial) = std.mem.take(mut s.channels[id].partial) else { fail bad("a message that wasn't announced") }
+    if partial.size is .Some(_) { fail bad("a message with two headers") }
+    if size > s.limits.max_message_size { fail bad("a message of $size bytes, but max_message_size is ${s.limits.max_message_size}") }
+    partial.size = .Some(size)
+    partial.properties = properties
+    partial.body.reserve(std.num.min(size, TRUSTED_SIZE))
+    s.channels[id].partial = .Some(partial)
+    if size == 0 { s.finish(id)? }
+}
+
+priv fn Session.take_body(mut s: Session, id: u64, payload: [u8]) fails { amqp.Error } {
+    if s.channels[id].phase is .Closing { return }
+    let .Some(partial) = std.mem.take(mut s.channels[id].partial) else { fail bad("a body without a message") }
+    let .Some(size) = partial.size else { fail bad("a body without a header") }
+    if partial.body.len() + payload.len() > size { fail bad("a body that is longer than announced") }
+    partial.body.push_bytes(payload)
+    let done = partial.body.len() == size
+    s.channels[id].partial = .Some(partial)
+    if done { s.finish(id)? }
+}
+
+/// Hands on a message that is complete.
+priv fn Session.finish(mut s: Session, id: u64) fails { amqp.Error } {
+    let .Some(done) = std.mem.take(mut s.channels[id].partial) else { return }
+    let Partial { method, properties, body: bytes, .. } = move done
+    let body = bytes.into_vec()
+    let channel_id = s.channels[id].serial
+    match move method {
+        .Deliver { consumer_tag, delivery_tag, redelivered, exchange, routing_key } => {
+            let .Some(at) = s.active_consumer(id, consumer_tag) else { fail bad("a message for a consumer that doesn't exist") }
+            let d = amqp.Delivery { consumer_tag, delivery_tag, redelivered, exchange, routing_key, properties, body, channel_id }
+            s.held += weight(d.properties, d.body)
+            s.channels[id].consumers[at].waiting.push_back(d)
+        },
+        .Return { code, text, exchange, routing_key } => {
+            s.held += weight(properties, body)
+            s.channels[id].returns.push(amqp.Return { code, text, exchange, routing_key, properties, body })
+        },
+        .GetOk { delivery_tag, redelivered, exchange, routing_key, message_count } => {
+            s.channels[id].call = .Got(amqp.Delivery {
+                consumer_tag: "", delivery_tag, redelivered, exchange, routing_key, properties, body, message_count: .Some(message_count), channel_id,
+            })
+        },
+        _ => (),
+    }
+}
+
+/// About how many bytes a waiting message takes.
+priv fn weight(p: amqp.Properties, body: [u8]) -> u64 { 512 + body.len() + table_weight(p.headers) }
+
+priv fn table_weight(t: amqp.Table) -> u64 {
+    let sum: u64 = 0
+    for field in t.fields() { sum += 32 + field.name.len() + value_weight(field.value) }
+    sum
+}
+
+priv fn value_weight(v: amqp.Value) -> u64 {
+    match v {
+        .Str(text) => 48 + text.len(),
+        .Bytes(bytes) => 48 + bytes.len(),
+        .Table(t) => 48 + table_weight(t),
+        .Array(items) => {
+            let sum: u64 = 48
+            for item in items { sum += value_weight(item) }
+            sum
+        },
+        _ => 48,
+    }
+}
+
+// ---- Consumers ----
+
+/// True until the channel's handle is closed, even if the channel itself has broken.
+pub fn Session.is_held(s: Session, id: u64, serial: u64) -> bool { s.channels[id].serial == serial }
+
+/// True if a consumer was cancelled by either side and has no more messages.
+pub fn Session.is_over(s: Session, id: u64, serial: u64, generation: u64) -> bool {
+    if !s.is_held(id, serial) { return true }
+    let .Some(i) = s.find_consumer(id, generation) else { return true }
+    !(s.channels[id].consumers[i].end is .None) && s.channels[id].consumers[i].waiting.is_empty()
+}
+
+/// Calls and waiters keep their original generation even when the broker reuses a tag.
+pub fn Session.find_consumer(s: Session, id: u64, generation: u64) -> Option<u64> {
+    for i in 0..s.channels[id].consumers.len() {
+        if s.channels[id].consumers[i].generation == generation { return .Some(i) }
+    }
+    .None
+}
+
+/// Deliveries from the wire belong only to the current subscription.
+priv fn Session.active_consumer(s: Session, id: u64, tag: str) -> Option<u64> {
+    for i in 0..s.channels[id].consumers.len() {
+        if s.channels[id].consumers[i].end is .None && s.channels[id].consumers[i].tag == tag { return .Some(i) }
+    }
+    .None
+}
+
+priv fn Session.start_consumer(mut s: Session, id: u64, tag: str) -> u64 fails { amqp.Error } {
+    if s.active_consumer(id, tag).is_some() { fail bad("a consumer tag that is already in use") }
+    s.channels[id].last_consumer += 1
+    let generation = s.channels[id].last_consumer
+    let no_ack = s.channels[id].no_ack
+    s.channels[id].consumers.push(ConsumerState { generation, tag: tag.clone(), no_ack, waiting: std.VecDeque.new(), end: .None })
+    generation
+}
+
+priv fn Session.end_consumer(mut s: Session, id: u64, tag: str, end: End) {
+    let .Some(i) = s.active_consumer(id, tag) else { return }
+    s.channels[id].consumers[i].end = end
+    if s.channels[id].consumers[i].end is .ByClient && s.channels[id].consumers[i].waiting.is_empty() { s.drop_consumer(id, i) }
+}
+
+priv fn Session.drop_consumer(mut s: Session, id: u64, i: u64) { let _ = s.channels[id].consumers.try_remove(i) }
+
+/// What a consumer has to say.
+pub enum Next {
+    Delivery(amqp.Delivery),
+    /// Nothing yet.
+    Wait,
+    /// This side cancelled it, and all its messages are fetched.
+    Ended,
+}
+
+/// The next message for one consumer.
+pub fn Session.next_delivery(mut s: Session, id: u64, serial: u64, generation: u64) -> Next fails { amqp.Error } {
+    if !s.is_held(id, serial) { s.check(id, serial)? }
+    let .Some(i) = s.find_consumer(id, generation) else {
+        s.check(id, serial)?
+        return .Ended
+    }
+    // Messages of a broken channel come again, unless the server counts them as done already.
+    if !s.channels[id].consumers[i].no_ack { s.check(id, serial)? }
+    if s.channels[id].consumers[i].waiting.pop_front() is .Some(d) {
+        s.held = s.held.saturating_sub(weight(d.properties, d.body))
+        return .Delivery(d)
+    }
+    s.check(id, serial)?
+    match s.channels[id].consumers[i].end {
+        .None => .Wait,
+        .ByClient => {
+            s.drop_consumer(id, i)
+            .Ended
+        },
+        // Stays, so that every task that asks finds out.
+        .ByServer => fail .ConsumerCancelled(s.channels[id].consumers[i].tag.clone()),
+    }
+}
+
+/// The next message for any consumer of a channel, in the order they arrived. If a consumer was
+/// cancelled by the server, says so after its last message.
+pub fn Session.next_event(mut s: Session, id: u64, serial: u64) -> Option<amqp.ChannelEvent> fails { amqp.Error } {
+    if !s.is_held(id, serial) { s.check(id, serial)? }
+    let best: Option<(u64, u64)> = .None
+    let cancelled: Option<u64> = .None
+    let i: u64 = 0
+    while i < s.channels[id].consumers.len() {
+        match s.channels[id].consumers[i].waiting.front() {
+            .Some(d) => if best is .None || d.delivery_tag < (best ?? (0, 0)).1 { best = .Some((i, d.delivery_tag)) },
+            .None => match s.channels[id].consumers[i].end {
+                .None => (),
+                .ByServer => cancelled = .Some(i),
+                .ByClient => {
+                    s.drop_consumer(id, i)
+                    continue
+                },
+            },
+        }
+        i += 1
+    }
+    if best is .Some((at, _)) {
+        let generation = s.channels[id].consumers[at].generation
+        if s.next_delivery(id, serial, generation)? is .Delivery(d) { return .Some(.Delivery(d)) }
+    }
+    s.check(id, serial)?
+    let .Some(at) = cancelled else { return .None }
+    let ConsumerState { tag, .. } = s.channels[id].consumers.remove(at) ?? return .None
+    .Some(.Cancelled { consumer_tag: tag })
+}
+
+/// Messages that came back because no queue wanted them.
+pub fn Session.take_returns(mut s: Session, id: u64, serial: u64) -> Vec<amqp.Return> {
+    if !s.is_held(id, serial) { return [] }
+    let back = std.mem.take(mut s.channels[id].returns)
+    for r in back { s.held = s.held.saturating_sub(weight(r.properties, r.body)) }
+    back
+}
+
+// ---- Channels ----
+
+/// Fails if the channel can't be used any more.
+pub fn Session.check(s: Session, id: u64, serial: u64) fails { amqp.Error } {
+    if s.channels[id].serial != serial { fail .Closed("the channel is closed") }
+    if s.channels[id].closed is .Some(e) { fail e.clone() }
+    if s.ended is .Some(e) { fail e.clone() }
+}
+
+/// Reserves a number for a new channel.
+pub fn Session.new_channel(mut s: Session, serial: u64) -> u64 fails { amqp.Error } {
+    if s.ended is .Some(e) { fail e.clone() }
+    let free: Option<u64> = for i in 1..s.channels.len() { if s.channels[i].phase is .Free { break Option<u64>.Some(i) } } else { Option<u64>.None }
+    let id = free ?? s.channels.len()
+    if id > s.limits.channel_max { fail .Argument("all ${s.limits.channel_max} channels of the connection are in use") }
+    if id == s.channels.len() { s.channels.push(Slot {}) }
+    s.channels[id] = Slot { phase: .Open, serial }
+    id
+}
+
+/// Marks a channel as unusable, and drops what it held. Messages that the server counts as done stay.
+priv fn Session.shut(mut s: Session, id: u64, why: amqp.Error) {
+    if s.channels[id].closed is .None { s.channels[id].closed = .Some(why.clone()) }
+    s.channels[id].call = .Idle
+    s.channels[id].partial = .None
+    let dropped: u64 = 0
+    for i in 0..s.channels[id].consumers.len() {
+        if s.channels[id].consumers[i].no_ack { continue }
+        while s.channels[id].consumers[i].waiting.pop_front() is .Some(d) { dropped += weight(d.properties, d.body) }
+    }
+    s.held = s.held.saturating_sub(dropped)
+}
+
+/// Starts to close a channel from this side. False if there is nothing to wait for.
+pub fn Session.close_channel(mut s: Session, id: u64, serial: u64, why: amqp.Error) -> bool {
+    if s.channels[id].serial != serial { return false }
+    if s.channels[id].phase is .Open && s.ended is .None {
+        s.send(id, .ChannelClose(amqp.CloseReason { code: 200, text: "Goodbye" }))
+        s.channels[id].phase = .Closing
+    }
+    s.shut(id, why)
+    s.channels[id].phase is .Closing && s.ended is .None
+}
+
+/// Gives the number of a closed channel back. One that the server still holds on to stays taken.
+pub fn Session.free_channel(mut s: Session, id: u64, serial: u64) {
+    if s.channels[id].serial != serial { return }
+    let _ = s.take_returns(id, serial)
+    for i in 0..s.channels[id].consumers.len() {
+        while s.channels[id].consumers[i].waiting.pop_front() is .Some(d) { s.held = s.held.saturating_sub(weight(d.properties, d.body)) }
+    }
+    let phase = s.channels[id].phase
+    s.channels[id] = Slot { phase: if phase is .Closing { .Closing } else { .Free } }
+}
+
+/// Ends everything, because the connection is gone.
+pub fn Session.end(mut s: Session, why: amqp.Error) {
+    if s.ended is .None { s.ended = .Some(why.clone()) }
+    s.out = std.bytes.Bytes.new()
+    for id in 1..s.channels.len() { if s.channels[id].phase is .Open { s.shut(id, s.ended ?? why) } }
+}
+
+// ---- Calls ----
+
+/// Sends a method that the server answers. False if another call on the channel has to end first.
+pub fn Session.ask(mut s: Session, id: u64, serial: u64, m: amqp.internal.wire.Method) -> bool fails { amqp.Error } {
+    s.check(id, serial)?
+    if !(s.channels[id].call is .Idle) { return false }
+    let at = s.out.len()
+    amqp.internal.wire.write_method(mut s.out, id.to_u16(), m, s.limits.frame_max)?
+    // The wire order is fixed here, under the channel lock. A concurrent publish after
+    // confirm.select already counts, even before the server replies with select-ok.
+    if m is .ConfirmSelect && s.channels[id].confirms is .None { s.channels[id].confirms = .Some(Confirms {}) }
+    if m is .Consume { no_ack, .. } { s.channels[id].no_ack = no_ack }
+    let number = std.bytes.load_u32_be(s.out.view_of(), at + 7)
+    // An answer has the next number, but for one.
+    s.channels[id].call = .Asked { answer: if number == EXCHANGE_UNBIND { EXCHANGE_UNBIND_OK } else { number + 1 } }
+    true
+}
+
+/// The answer to the call, if it is there.
+pub fn Session.take_answer(mut s: Session, id: u64, serial: u64) -> Option<Call> fails { amqp.Error } {
+    s.check(id, serial)?
+    if s.channels[id].call is .Idle | .Asked { .. } { return .None }
+    .Some(std.mem.replace(mut s.channels[id].call, .Idle))
+}
+
+/// Sends a method that has no answer.
+pub fn Session.tell(mut s: Session, id: u64, serial: u64, m: amqp.internal.wire.Method) fails { amqp.Error } {
+    s.check(id, serial)?
+    amqp.internal.wire.write_method(mut s.out, id.to_u16(), m, s.limits.frame_max)?
+}
+
+// ---- Publishing ----
+
+/// Why the server takes no messages on this channel for now.
+pub fn Session.refuses(s: Session, id: u64) -> Option<str> {
+    if s.blocked is .Some(reason) { return .Some(reason.clone()) }
+    if s.channels[id].paused { .Some("it asked this channel to pause") } else { .None }
+}
+
+/// Queues a message. Returns its number, or 0 if the channel doesn't have confirms.
+pub fn Session.publish(mut s: Session, id: u64, serial: u64, m: amqp.internal.wire.Method, p: amqp.Properties, body: [u8]) -> u64 fails { amqp.Error } {
+    s.check(id, serial)?
+    amqp.internal.wire.write_message(mut s.out, id.to_u16(), m, p, body, s.limits.frame_max)?
+    if s.channels[id].confirms is .None { return 0 }
+    let c = std.mem.take(mut s.channels[id].confirms) ?? return 0
+    let tag = c.next
+    c.next += 1
+    s.channels[id].confirms = .Some(c)
+    tag
+}
+
+/// Notes that the server has answered for a message, or for all up to it.
+priv fn Session.settle(mut s: Session, id: u64, tag: u64, multiple: bool, refused: bool) fails { amqp.Error } {
+    // Checks before it changes anything: after a failure, what is unconfirmed must still be known.
+    let next = if s.channels[id].confirms is .Some(c) { c.next } else { fail bad("a confirm on a channel without confirms") }
+    // 0 with `multiple` means all of them.
+    let last = if tag == 0 && multiple { next - 1 } else { tag }
+    if last >= next || (last == 0 && !multiple) { fail bad("a confirm for a message that was never sent") }
+    let .Some(c) = std.mem.take(mut s.channels[id].confirms) else { return }
+    let first = if multiple { c.base } else { last }
+    for n in first..last + 1 {
+        if c.is_settled(n) { continue }
+        if refused { c.nacked.push(n) }
+        if n > c.base {
+            let _ = c.early.insert(n)
+            continue
+        }
+        c.base += 1
+        while c.early.remove(c.base) { c.base += 1 }
+    }
+    s.channels[id].confirms = .Some(c)
+}
+
+pub fn Confirms.is_settled(c: Confirms, tag: u64) -> bool { tag < c.base || c.early.contains(tag) }
+
+/// The number of the last message, or 0.
+pub fn Session.last_published(s: Session, id: u64, serial: u64) -> u64 { if s.is_held(id, serial) && s.channels[id].confirms is .Some(c) { c.next - 1 } else { 0 } }
+
+/// True once every message up to `tag` is answered for.
+pub fn Session.is_confirmed_up_to(s: Session, id: u64, tag: u64) -> bool { if s.channels[id].confirms is .Some(c) { c.base > tag } else { false } }
+
+pub fn Session.is_confirmed(s: Session, id: u64, tag: u64) -> bool { if s.channels[id].confirms is .Some(c) { tag != 0 && c.is_settled(tag) } else { false } }
+
+/// Resolve the target once, before sleeping. Settled results survive a broken connection.
+pub fn Session.confirm_target(s: Session, id: u64, serial: u64, requested: Option<u64>) -> u64 fails { amqp.Error } {
+    if !s.is_held(id, serial) { fail .Closed("the channel is closed") }
+    let .Some(c) = s.channels[id].confirms else { fail .Argument("call confirm_select before waiting for confirms") }
+    let .Some(tag) = requested else { return c.next - 1 }
+    if tag == 0 || tag >= c.next { fail .Argument("this channel has no publish with that confirmation number") }
+    tag
+}
+
+/// Once the bounded history rolls over, older results are unknown. Never turn a refusal
+/// into a successful confirmation just because another task already saw it.
+priv const REFUSAL_HISTORY: u64 = 4096
+
+priv fn Confirms.remember(mut c: Confirms, tag: u64) {
+    if c.reported.len() >= REFUSAL_HISTORY {
+        let oldest = c.reported.key_at(0) ?? 0
+        let _ = c.reported.remove(oldest)
+        c.expired_through = std.num.max(c.expired_through, oldest)
+    }
+    c.reported.insert(tag, true)
+}
+
+pub fn Session.confirm_result(mut s: Session, id: u64, serial: u64, tag: u64, all: bool) fails { amqp.Error } {
+    let settled = if all { s.is_confirmed_up_to(id, tag) } else { s.is_confirmed(id, tag) }
+    if !settled || !s.is_held(id, serial) {
+        s.check(id, serial)?
+        fail .Timeout { doing: "waiting for the server to confirm" }
+    }
+    if !all && s.channels[id].confirms is .Some(c) {
+        if c.reported.contains(tag) { fail .Nacked([tag]) }
+        if tag <= c.expired_through && !c.nacked.contains(tag) { fail .Argument("the confirmation is too old to look up") }
+    }
+    let refused = s.take_nacked(id, if all { 0 } else { tag }, tag)
+    if !refused.is_empty() { fail .Nacked(refused) }
+}
+
+/// Takes the refused messages among those from `first` to `last`.
+pub fn Session.take_nacked(mut s: Session, id: u64, first: u64, last: u64) -> Vec<u64> {
+    let c = std.mem.take(mut s.channels[id].confirms) ?? return []
+    let hit = [n for n in c.nacked if n >= first && n <= last]
+    for tag in hit { c.remember(tag) }
+    c.nacked.retain { n => n < first || n > last }
+    s.channels[id].confirms = .Some(c)
+    hit
+}
+
+/// The messages that nobody has answered for.
+pub fn Session.unconfirmed(s: Session, id: u64, serial: u64) -> Vec<u64> {
+    if !s.is_held(id, serial) { return [] }
+    let .Some(c) = s.channels[id].confirms else { return [] }
+    [n for n in c.base..c.next if !c.early.contains(n)]
+}

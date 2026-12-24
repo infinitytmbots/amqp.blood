@@ -1,0 +1,136 @@
+/// Publishing, and finding out what became of it.
+namespace amqp
+
+/// Sends a message to an exchange, which hands it to the queues whose bindings fit `routing_key`.
+///
+/// The empty exchange name stands for the default exchange, which hands a message to the queue that
+/// is called like the routing key.
+///
+/// Returns once the message has left. That says nothing about its arrival: for that, call
+/// [[Channel.confirm_select]] first, and [[Channel.wait_for_confirms]] afterwards. Then the messages
+/// are numbered from 1, and this returns the number. Without confirms it returns 0.
+///
+/// With `mandatory`, a message that no queue wants comes back: see [[Channel.take_returns]].
+/// Otherwise the server drops it.
+///
+/// While the server takes no messages, this waits, and fails with [[Error.Blocked]] when time runs
+/// out. A failure with [[Error.Timeout]] means that the message may still arrive.
+pub fn Channel.publish(ch: Channel, exchange: str, routing_key: str, body: [u8], properties: Properties = Properties {}, mandatory: bool = false) -> u64 needs { Io } fails { Error } {
+    let sent: Result<u64, Error> = ch.core.with { core => try send(core, ch.id, ch.serial, exchange, routing_key, body, properties, mandatory) }
+    match move sent {
+        .Ok(tag) => tag,
+        .Err(e) => fail e,
+    }
+}
+
+/// Bytes that may wait to be sent before publishing itself waits.
+priv const MAX_QUEUED: u64 = 1_048_576
+
+/// What came of an attempt to publish.
+priv enum Sending {
+    /// With the message's number, and where it ends in the stream.
+    Queued { tag: u64, end: u64 },
+    /// Too much waits to be sent. It has left when the stream gets here.
+    Full { end: u64 },
+    Refused { reason: str },
+    Failed(Error),
+}
+
+priv fn send(core: Core, id: u64, serial: u64, exchange: str, routing_key: str, body: [u8], properties: Properties, mandatory: bool) -> u64
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    let deadline = core_deadline(core)
+    let m = internal.wire.Method.Publish { exchange: exchange.clone(), routing_key: routing_key.clone(), mandatory }
+    loop {
+        let (sending, after) = core.state.with { mut s => (try_send(mut s, id, serial, m, properties, body), news(mut s)) }
+        core_tell(core, move after)
+        match move sending {
+            .Queued { tag, end } => {
+                if !core_wait(core, .Sent(end), deadline)? { fail .Timeout { doing: "sending a message" } }
+                // The connection may have ended before the message left.
+                if lost_before(core, end) is .Some(e) { fail e.clone() }
+                return tag
+            },
+            .Full { end } => { if !core_wait(core, .Sent(end), deadline)? { fail .Timeout { doing: "sending a message" } } },
+            .Refused { reason } => { if !core_wait(core, .Room { id, serial }, deadline)? { fail .Blocked { reason } } },
+            .Failed(e) => fail e,
+        }
+    }
+}
+
+/// Why the connection ended before the stream got to `end`, if it did.
+priv fn lost_before(core: Core, end: u64) -> Option<Error> { core.state.with { mut s => if s.sent < end { s.session.ended.clone() } else { Option<Error>.None } } }
+
+priv fn try_send(mut s: State, id: u64, serial: u64, m: internal.wire.Method, p: Properties, body: [u8]) -> Sending needs { std.sys.Net, std.sys.Clock } {
+    if (try s.session.check(id, serial)) is .Err(e) { return .Failed(e.clone()) }
+    if s.session.refuses(id) is .Some(reason) { return .Refused { reason: reason.clone() } }
+    if s.session.out.len() > MAX_QUEUED { return .Full { end: bytes_queued(s) } }
+    match (try s.session.publish(id, serial, m, p, body)) {
+        .Err(e) => .Failed(e),
+        .Ok(tag) => {
+            let end = bytes_queued(s)
+            flush_or_give_up(mut s)
+            .Queued { tag, end }
+        },
+    }
+}
+
+// ---- Confirms ----
+
+/// Makes the server answer for every message published on this channel from now on.
+pub fn Channel.confirm_select(ch: Channel) needs { Io } fails { Error } { let _ = channel_call(ch, .ConfirmSelect, "turning on confirms")? }
+
+/// Waits until the server has answered for every message published on this channel so far. It answers
+/// once a message is stored as safely as its queue and `delivery_mode` ask for.
+///
+/// Requires [[Channel.confirm_select]]. Reports each new refusal once with [[Error.Nacked]].
+/// A refused publish may still have reached some queues. After a connection failure, check
+/// individual results and [[Channel.unconfirmed]] before deciding what to retry.
+pub fn Channel.wait_for_confirms(ch: Channel) needs { Io } fails { Error } { ch.await_confirms(.None)? }
+
+/// Waits for one message by the positive number returned by [[Channel.publish]] on this
+/// channel. Repeated waits preserve a refusal, including after a batch wait. The channel
+/// keeps the last 4096 reported refusals. Older results can fail with [[Error.Argument]].
+pub fn Channel.wait_for_confirm(ch: Channel, tag: u64) needs { Io } fails { Error } { ch.await_confirms(.Some(tag))? }
+
+priv fn Channel.await_confirms(ch: Channel, requested: Option<u64>) needs { Io } fails { Error } {
+    let done: Result<(), Error> = ch.core.with { core => try confirmed(core, ch.id, ch.serial, requested) }
+    if done is .Err(e) { fail e.clone() }
+}
+
+priv fn confirmed(core: Core, id: u64, serial: u64, requested: Option<u64>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    let tag = core.state.with { mut s => try s.session.confirm_target(id, serial, requested) }?
+    let all = requested.is_none()
+    let _ = core_wait(core, .Confirm { id, serial, tag, all }, core_deadline(core))?
+    let result: Result<(), Error> = core.state.with { mut s => try s.session.confirm_result(id, serial, tag, all) }
+    result?
+}
+
+/// The numbers of the messages that the server hasn't answered for. This also works after the channel
+/// or connection broke. Some may have arrived. Refusals are answers and are excluded.
+pub fn Channel.unconfirmed(ch: Channel) -> Vec<u64> { ch.core.with { core => open_ones(core, ch.id, ch.serial) } }
+
+priv fn open_ones(core: Core, id: u64, serial: u64) -> Vec<u64> { core.state.with { mut s => s.session.unconfirmed(id, serial) } }
+
+/// Takes the mandatory messages that came back so far because no queue wanted them.
+///
+/// The server sends a message back before it confirms it. So after [[Channel.wait_for_confirms]],
+/// this has all of them.
+pub fn Channel.take_returns(ch: Channel) -> Vec<Return> needs { Io } fails { Error } {
+    let looked: Result<bool, Error> = ch.core.with { core => try core_wait(core, .End, 0) }
+    if looked is .Err(e) { fail e.clone() }
+    ch.core.with { core => returns_of(core, ch.id, ch.serial) }
+}
+
+priv fn returns_of(core: Core, id: u64, serial: u64) -> Vec<Return> { core.state.with { mut s => s.session.take_returns(id, serial) } }
+
+// ---- Transactions ----
+
+/// Makes publishing and acknowledging on this channel wait for [[Channel.tx_commit]]. Confirms are
+/// much faster, and a channel can't have both.
+pub fn Channel.tx_select(ch: Channel) needs { Io } fails { Error } { let _ = channel_call(ch, .TxSelect, "starting a transaction")? }
+
+/// Makes everything since the last commit count, and starts the next transaction.
+pub fn Channel.tx_commit(ch: Channel) needs { Io } fails { Error } { let _ = channel_call(ch, .TxCommit, "committing a transaction")? }
+
+/// Drops everything since the last commit, and starts the next transaction.
+pub fn Channel.tx_rollback(ch: Channel) needs { Io } fails { Error } { let _ = channel_call(ch, .TxRollback, "rolling a transaction back")? }

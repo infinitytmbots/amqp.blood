@@ -1,0 +1,7 @@
+/// Compares this library with others. `run.sh` puts it into a workspace of its own, so nothing here
+/// is part of the `amqp` package.
+Package {
+    name: "amqp-bench"
+    entry: "bench.main"
+    deps: [Dep { name: "amqp", caps: [.Clock, .Fs, .Net, .Random] }]
+}
