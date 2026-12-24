@@ -2,8 +2,8 @@ title: "amqp: RabbitMQ client for Blood"
 description: "amqp is a RabbitMQ client for the Blood programming language, with publisher confirms, consumers, recovery and a fake broker for tests."
 remote_theme: just-the-docs/just-the-docs@v0.12.0
 plugins: [jekyll-remote-theme, jekyll-seo-tag, jekyll-sitemap]
-url: https://infinitytmbots.github.io
-baseurl: /amqp.blood
+url: https://amqp.bloodpkgs.org
+baseurl: ""
 color_scheme: blood
 defaults:
   - scope: { path: "" }

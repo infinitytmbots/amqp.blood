@@ -4,7 +4,7 @@
 
 ---
 
-Source: https://infinitytmbots.github.io/amqp.blood/
+Source: https://amqp.bloodpkgs.org/
 
 # amqp
 
@@ -75,19 +75,19 @@ It prints `Hello, Blood!`.
 
 ## Where next
 
-- [Connect](https://infinitytmbots.github.io/amqp.blood/connect.html): addresses, TLS, heartbeats and settings
-- [Queues and exchanges](https://infinitytmbots.github.io/amqp.blood/queues-and-exchanges.html)
-- [Publish](https://infinitytmbots.github.io/amqp.blood/publish.html): properties, confirms and returned messages
-- [Consume](https://infinitytmbots.github.io/amqp.blood/consume.html): acknowledgements and prefetch
-- [Reconnect](https://infinitytmbots.github.io/amqp.blood/reconnect.html): carry on after a failure
-- [Errors](https://infinitytmbots.github.io/amqp.blood/errors.html)
-- [Testing](https://infinitytmbots.github.io/amqp.blood/testing.html): test your app without a server
-- [Security and limits](https://infinitytmbots.github.io/amqp.blood/security-and-limits.html): read this before you deploy
-- [Reference](https://infinitytmbots.github.io/amqp.blood/reference/): every public function and type
+- [Connect](https://amqp.bloodpkgs.org/connect.html): addresses, TLS, heartbeats and settings
+- [Queues and exchanges](https://amqp.bloodpkgs.org/queues-and-exchanges.html)
+- [Publish](https://amqp.bloodpkgs.org/publish.html): properties, confirms and returned messages
+- [Consume](https://amqp.bloodpkgs.org/consume.html): acknowledgements and prefetch
+- [Reconnect](https://amqp.bloodpkgs.org/reconnect.html): carry on after a failure
+- [Errors](https://amqp.bloodpkgs.org/errors.html)
+- [Testing](https://amqp.bloodpkgs.org/testing.html): test your app without a server
+- [Security and limits](https://amqp.bloodpkgs.org/security-and-limits.html): read this before you deploy
+- [Reference](https://amqp.bloodpkgs.org/reference/): every public function and type
 
 ---
 
-Source: https://infinitytmbots.github.io/amqp.blood/connect.html
+Source: https://amqp.bloodpkgs.org/connect.html
 
 # Connect
 
@@ -168,7 +168,7 @@ Unknown options are refused.
 
 ---
 
-Source: https://infinitytmbots.github.io/amqp.blood/queues-and-exchanges.html
+Source: https://amqp.bloodpkgs.org/queues-and-exchanges.html
 
 # Queues and exchanges
 
@@ -223,7 +223,7 @@ fn listen(channel: amqp.Channel, pattern: str) -> amqp.Consumer from { channel }
 - **Temporary queues must be exclusive** since 4.3. A queue with `durable: false` alone is refused.
 - **Messages** may have 16 MiB by default since 4.0. The server's `max_message_size` changes that.
 - **The delivery limit** of quorum queues counts `reject` with `requeue`, but since 4.3 not `nack`. So use `reject` for messages that your code fails on.
-- **The prefetch limit for a whole channel** is on its way out: see [Consume](https://infinitytmbots.github.io/amqp.blood/consume.html#prefetch).
+- **The prefetch limit for a whole channel** is on its way out: see [Consume](https://amqp.bloodpkgs.org/consume.html#prefetch).
 
 ## Look without creating
 
@@ -243,7 +243,7 @@ fn has_queue(connection: amqp.Connection, name: str) -> bool needs { amqp.Io } f
 
 ---
 
-Source: https://infinitytmbots.github.io/amqp.blood/publish.html
+Source: https://amqp.bloodpkgs.org/publish.html
 
 # Publish
 
@@ -323,7 +323,7 @@ Headers are a `Table`, like the arguments of a queue. RabbitMQ sorts them by nam
 
 ---
 
-Source: https://infinitytmbots.github.io/amqp.blood/consume.html
+Source: https://amqp.bloodpkgs.org/consume.html
 
 # Consume
 
@@ -341,7 +341,7 @@ fn resize_images(channel: amqp.Channel) needs { amqp.Io } fails { amqp.Error } {
 
 `next` waits for a message, and `next_timeout(ms)` waits only so long. After `channel.cancel(consumer.tag())`, `next` drains any deliveries already buffered for that consumer and then returns `.None`. Reusing the tag starts a separate consumer. The old handle can never read its deliveries.
 
-The server can cancel a consumer too, for example because the queue was deleted. Then `next` fails with `Error.ConsumerCancelled`, so that your app doesn't stop working without a word. [`with_recovery`](https://infinitytmbots.github.io/amqp.blood/reconnect.html) starts over in that case.
+The server can cancel a consumer too, for example because the queue was deleted. Then `next` fails with `Error.ConsumerCancelled`, so that your app doesn't stop working without a word. [`with_recovery`](https://amqp.bloodpkgs.org/reconnect.html) starts over in that case.
 
 ## Say what became of each message
 
@@ -413,7 +413,7 @@ fn resize_next(channel: amqp.Channel, consumer: amqp.Consumer) needs { amqp.Io }
 
 ---
 
-Source: https://infinitytmbots.github.io/amqp.blood/reconnect.html
+Source: https://amqp.bloodpkgs.org/reconnect.html
 
 # Reconnect
 
@@ -450,11 +450,11 @@ If your function should also start over after a mistake on a channel, catch `Err
 
 - **Consuming:** messages that weren't acknowledged come again, also those that were already handled when the connection broke. Handling a message twice must do no harm.
 - **Acknowledging:** a message from before the failure can't be acknowledged afterwards. That fails with `Error.Argument`, and never hits another message.
-- Use [confirms](https://infinitytmbots.github.io/amqp.blood/publish.html#confirms) to track publishes. `unconfirmed()` excludes refusals. Both refused and unanswered publishes can have reached a queue, so deduplicate retries. Use mandatory publishing and check returns to detect messages that matched no queue.
+- Use [confirms](https://amqp.bloodpkgs.org/publish.html#confirms) to track publishes. `unconfirmed()` excludes refusals. Both refused and unanswered publishes can have reached a queue, so deduplicate retries. Use mandatory publishing and check returns to detect messages that matched no queue.
 
 ---
 
-Source: https://infinitytmbots.github.io/amqp.blood/errors.html
+Source: https://amqp.bloodpkgs.org/errors.html
 
 # Errors
 
@@ -505,7 +505,7 @@ The server doesn't answer a plain `publish` or `ack`. If one is wrong, for examp
 
 ---
 
-Source: https://infinitytmbots.github.io/amqp.blood/testing.html
+Source: https://amqp.bloodpkgs.org/testing.html
 
 # Test your app without a server
 
@@ -544,7 +544,7 @@ Queues, bindings, acknowledgements, prefetch limits, dead-lettering, mandatory m
 
 ---
 
-Source: https://infinitytmbots.github.io/amqp.blood/security-and-limits.html
+Source: https://amqp.bloodpkgs.org/security-and-limits.html
 
 # Security and limits
 
@@ -573,7 +573,7 @@ Because Blood doesn't have what they need yet:
 Not built so far:
 
 - OAuth 2 tokens that are renewed on an open connection, several server addresses, proxies, `basic.recover`, and AMQP 1.0.
-- Finding out by itself what was declared before a connection broke. Your function [sets it up again](https://infinitytmbots.github.io/amqp.blood/reconnect.html).
+- Finding out by itself what was declared before a connection broke. Your function [sets it up again](https://amqp.bloodpkgs.org/reconnect.html).
 
 Good to know:
 
@@ -583,7 +583,7 @@ Good to know:
 
 ---
 
-Source: https://infinitytmbots.github.io/amqp.blood/reference/channel.html
+Source: https://amqp.bloodpkgs.org/reference/channel.html
 
 # Channel
 
@@ -593,7 +593,7 @@ pub struct Channel {
 }
 ```
 
-A channel of a [`Connection`](https://infinitytmbots.github.io/amqp.blood/reference/connection.html#connection): the place to declare, publish and consume.
+A channel of a [`Connection`](https://amqp.bloodpkgs.org/reference/connection.html#connection): the place to declare, publish and consume.
 
 The server closes a channel when a call on it goes wrong, for example when a queue doesn't exist.
 The call fails with `Error.ChannelClosed`, and so does every later one. Then open a new channel:
@@ -732,7 +732,7 @@ pub fn Channel.consume(ch: Channel, queue: str, options: ConsumeOptions = Consum
 
 Starts to receive the messages of a queue.
 
-Set a limit with [`Channel.qos`](https://infinitytmbots.github.io/amqp.blood/reference/channel.html#channel-qos) first: without one, the server sends everything it has.
+Set a limit with [`Channel.qos`](https://amqp.bloodpkgs.org/reference/channel.html#channel-qos) first: without one, the server sends everything it has.
 
 ## Channel.next_event
 
@@ -743,7 +743,7 @@ pub fn Channel.next_event(ch: Channel, wait_ms: u64) -> Option<ChannelEvent> nee
 Waits up to `wait_ms` for a message for any consumer of this channel, in the order they arrive.
 `.None` means there was none in that time.
 
-This lets one task serve many queues. Use either this or [`Consumer.next`](https://infinitytmbots.github.io/amqp.blood/reference/consumer.html#consumer-next) on a channel, not both.
+This lets one task serve many queues. Use either this or [`Consumer.next`](https://amqp.bloodpkgs.org/reference/consumer.html#consumer-next) on a channel, not both.
 
 ## Channel.cancel
 
@@ -751,7 +751,7 @@ This lets one task serve many queues. Use either this or [`Consumer.next`](https
 pub fn Channel.cancel(ch: Channel, consumer_tag: str) needs { Io } fails { Error }
 ```
 
-Stops a consumer, whose [`Consumer.next`](https://infinitytmbots.github.io/amqp.blood/reference/consumer.html#consumer-next) then returns `.None`. Messages it has already received can still be fetched and acknowledged.
+Stops a consumer, whose [`Consumer.next`](https://amqp.bloodpkgs.org/reference/consumer.html#consumer-next) then returns `.None`. Messages it has already received can still be fetched and acknowledged.
 
 ## Channel.get
 
@@ -759,7 +759,7 @@ Stops a consumer, whose [`Consumer.next`](https://infinitytmbots.github.io/amqp.
 pub fn Channel.get(ch: Channel, queue: str, no_ack: bool = false) -> Option<Delivery> needs { Io } fails { Error }
 ```
 
-Takes one message from a queue, or `.None` if it is empty. To receive many, [`Channel.consume`](https://infinitytmbots.github.io/amqp.blood/reference/channel.html#channel-consume) is
+Takes one message from a queue, or `.None` if it is empty. To receive many, [`Channel.consume`](https://amqp.bloodpkgs.org/reference/channel.html#channel-consume) is
 much faster.
 
 ## Channel.ack
@@ -803,10 +803,10 @@ The empty exchange name stands for the default exchange, which hands a message t
 is called like the routing key.
 
 Returns once the message has left. That says nothing about its arrival: for that, call
-[`Channel.confirm_select`](https://infinitytmbots.github.io/amqp.blood/reference/channel.html#channel-confirm-select) first, and [`Channel.wait_for_confirms`](https://infinitytmbots.github.io/amqp.blood/reference/channel.html#channel-wait-for-confirms) afterwards. Then the messages
+[`Channel.confirm_select`](https://amqp.bloodpkgs.org/reference/channel.html#channel-confirm-select) first, and [`Channel.wait_for_confirms`](https://amqp.bloodpkgs.org/reference/channel.html#channel-wait-for-confirms) afterwards. Then the messages
 are numbered from 1, and this returns the number. Without confirms it returns 0.
 
-With `mandatory`, a message that no queue wants comes back: see [`Channel.take_returns`](https://infinitytmbots.github.io/amqp.blood/reference/channel.html#channel-take-returns).
+With `mandatory`, a message that no queue wants comes back: see [`Channel.take_returns`](https://amqp.bloodpkgs.org/reference/channel.html#channel-take-returns).
 Otherwise the server drops it.
 
 While the server takes no messages, this waits, and fails with `Error.Blocked` when time runs
@@ -829,9 +829,9 @@ pub fn Channel.wait_for_confirms(ch: Channel) needs { Io } fails { Error }
 Waits until the server has answered for every message published on this channel so far. It answers
 once a message is stored as safely as its queue and `delivery_mode` ask for.
 
-Requires [`Channel.confirm_select`](https://infinitytmbots.github.io/amqp.blood/reference/channel.html#channel-confirm-select). Reports each new refusal once with `Error.Nacked`.
+Requires [`Channel.confirm_select`](https://amqp.bloodpkgs.org/reference/channel.html#channel-confirm-select). Reports each new refusal once with `Error.Nacked`.
 A refused publish may still have reached some queues. After a connection failure, check
-individual results and [`Channel.unconfirmed`](https://infinitytmbots.github.io/amqp.blood/reference/channel.html#channel-unconfirmed) before deciding what to retry.
+individual results and [`Channel.unconfirmed`](https://amqp.bloodpkgs.org/reference/channel.html#channel-unconfirmed) before deciding what to retry.
 
 ## Channel.wait_for_confirm
 
@@ -839,7 +839,7 @@ individual results and [`Channel.unconfirmed`](https://infinitytmbots.github.io/
 pub fn Channel.wait_for_confirm(ch: Channel, tag: u64) needs { Io } fails { Error }
 ```
 
-Waits for one message by the positive number returned by [`Channel.publish`](https://infinitytmbots.github.io/amqp.blood/reference/channel.html#channel-publish) on this
+Waits for one message by the positive number returned by [`Channel.publish`](https://amqp.bloodpkgs.org/reference/channel.html#channel-publish) on this
 channel. Repeated waits preserve a refusal, including after a batch wait. The channel
 keeps the last 4096 reported refusals. Older results can fail with `Error.Argument`.
 
@@ -860,7 +860,7 @@ pub fn Channel.take_returns(ch: Channel) -> Vec<Return> needs { Io } fails { Err
 
 Takes the mandatory messages that came back so far because no queue wanted them.
 
-The server sends a message back before it confirms it. So after [`Channel.wait_for_confirms`](https://infinitytmbots.github.io/amqp.blood/reference/channel.html#channel-wait-for-confirms),
+The server sends a message back before it confirms it. So after [`Channel.wait_for_confirms`](https://amqp.bloodpkgs.org/reference/channel.html#channel-wait-for-confirms),
 this has all of them.
 
 ## Channel.tx_select
@@ -869,7 +869,7 @@ this has all of them.
 pub fn Channel.tx_select(ch: Channel) needs { Io } fails { Error }
 ```
 
-Makes publishing and acknowledging on this channel wait for [`Channel.tx_commit`](https://infinitytmbots.github.io/amqp.blood/reference/channel.html#channel-tx-commit). Confirms are
+Makes publishing and acknowledging on this channel wait for [`Channel.tx_commit`](https://amqp.bloodpkgs.org/reference/channel.html#channel-tx-commit). Confirms are
 much faster, and a channel can't have both.
 
 ## Channel.tx_commit
@@ -900,7 +900,7 @@ pub enum ChannelEvent {
 }
 ```
 
-What [`Channel.next_event`](https://infinitytmbots.github.io/amqp.blood/reference/channel.html#channel-next-event) reports.
+What [`Channel.next_event`](https://amqp.bloodpkgs.org/reference/channel.html#channel-next-event) reports.
 
 ## QueueDeclareOptions
 
@@ -984,7 +984,7 @@ pub struct ConsumeOptions {
 
 ---
 
-Source: https://infinitytmbots.github.io/amqp.blood/reference/connection.html
+Source: https://amqp.bloodpkgs.org/reference/connection.html
 
 # Connection
 
@@ -994,9 +994,9 @@ pub struct Connection { priv core: std.sync.Shared<Core> }
 
 A connection to a RabbitMQ server.
 
-One connection serves many [`Channel`](https://infinitytmbots.github.io/amqp.blood/reference/channel.html#channel)s, and many tasks. It works without a task of its own: the
+One connection serves many [`Channel`](https://amqp.bloodpkgs.org/reference/channel.html#channel)s, and many tasks. It works without a task of its own: the
 calls that wait for the server also keep the connection going. If your code can be busy for longer
-than the heartbeat without making any call, let another task [`Connection.run`](https://infinitytmbots.github.io/amqp.blood/reference/connection.html#connection-run) it.
+than the heartbeat without making any call, let another task [`Connection.run`](https://amqp.bloodpkgs.org/reference/connection.html#connection-run) it.
 
 ```rust
 let connection = amqp.Connection.connect("amqp://localhost")?
@@ -1009,7 +1009,7 @@ defer connection.close()
 pub fn Connection.connect(url: str) -> Connection needs { Io } fails { Error }
 ```
 
-Connects to an address such as `amqp://user:password@host/vhost`. See [`Config.from_url`](https://infinitytmbots.github.io/amqp.blood/reference/other-types.html#config-from-url).
+Connects to an address such as `amqp://user:password@host/vhost`. See [`Config.from_url`](https://amqp.bloodpkgs.org/reference/other-types.html#config-from-url).
 
 ## Connection.connect_with
 
@@ -1033,8 +1033,8 @@ Opens a channel. Most of AMQP happens on channels. They are cheap, so use one fo
 pub fn Connection.create_confirm_channel(c: Connection) -> Channel needs { Io } fails { Error }
 ```
 
-Opens a channel with publisher confirms already enabled. Each [`Channel.publish`](https://infinitytmbots.github.io/amqp.blood/reference/channel.html#channel-publish) on
-it returns a number that can be passed to [`Channel.wait_for_confirm`](https://infinitytmbots.github.io/amqp.blood/reference/channel.html#channel-wait-for-confirm).
+Opens a channel with publisher confirms already enabled. Each [`Channel.publish`](https://amqp.bloodpkgs.org/reference/channel.html#channel-publish) on
+it returns a number that can be passed to [`Channel.wait_for_confirm`](https://amqp.bloodpkgs.org/reference/channel.html#channel-wait-for-confirm).
 
 ## Connection.is_open
 
@@ -1100,11 +1100,11 @@ pub enum ConnectionEvent {
 }
 ```
 
-News about a whole [`Connection`](https://infinitytmbots.github.io/amqp.blood/reference/connection.html#connection).
+News about a whole [`Connection`](https://amqp.bloodpkgs.org/reference/connection.html#connection).
 
 ---
 
-Source: https://infinitytmbots.github.io/amqp.blood/reference/consumer.html
+Source: https://amqp.bloodpkgs.org/reference/consumer.html
 
 # Consumer
 
@@ -1112,7 +1112,7 @@ Source: https://infinitytmbots.github.io/amqp.blood/reference/consumer.html
 pub struct Consumer { priv channel: view Channel, priv tag: str, priv generation: u64 }
 ```
 
-Receives the messages of one queue. Made by [`Channel.consume`](https://infinitytmbots.github.io/amqp.blood/reference/channel.html#channel-consume).
+Receives the messages of one queue. Made by [`Channel.consume`](https://amqp.bloodpkgs.org/reference/channel.html#channel-consume).
 
 ## Consumer.tag
 
@@ -1120,7 +1120,7 @@ Receives the messages of one queue. Made by [`Channel.consume`](https://infinity
 pub fn Consumer.tag(c: Consumer) -> str from {}
 ```
 
-The name to [`Channel.cancel`](https://infinitytmbots.github.io/amqp.blood/reference/channel.html#channel-cancel) this consumer with.
+The name to [`Channel.cancel`](https://amqp.bloodpkgs.org/reference/channel.html#channel-cancel) this consumer with.
 
 ## Consumer.next
 
@@ -1132,7 +1132,7 @@ Waits for the next message. `.None` means that you cancelled the consumer, and t
 more messages. If the server cancels it, this fails with `Error.ConsumerCancelled` after the last
 message.
 
-Acknowledge each message with [`Channel.ack`](https://infinitytmbots.github.io/amqp.blood/reference/channel.html#channel-ack) once it is handled, or refuse it.
+Acknowledge each message with [`Channel.ack`](https://amqp.bloodpkgs.org/reference/channel.html#channel-ack) once it is handled, or refuse it.
 
 ## Consumer.next_timeout
 
@@ -1140,8 +1140,8 @@ Acknowledge each message with [`Channel.ack`](https://infinitytmbots.github.io/a
 pub fn Consumer.next_timeout(c: Consumer, wait_ms: u64) -> Option<Delivery> needs { Io } fails { Error }
 ```
 
-Like [`Consumer.next`](https://infinitytmbots.github.io/amqp.blood/reference/consumer.html#consumer-next), but waits at most `wait_ms`. Then `.None` can also mean that nothing came:
-see [`Consumer.is_cancelled`](https://infinitytmbots.github.io/amqp.blood/reference/consumer.html#consumer-is-cancelled).
+Like [`Consumer.next`](https://amqp.bloodpkgs.org/reference/consumer.html#consumer-next), but waits at most `wait_ms`. Then `.None` can also mean that nothing came:
+see [`Consumer.is_cancelled`](https://amqp.bloodpkgs.org/reference/consumer.html#consumer-is-cancelled).
 
 ## Consumer.is_cancelled
 
@@ -1167,7 +1167,7 @@ pub struct NackOptions {
 
 ---
 
-Source: https://infinitytmbots.github.io/amqp.blood/reference/error.html
+Source: https://amqp.bloodpkgs.org/reference/error.html
 
 # Error
 
@@ -1209,7 +1209,7 @@ pub enum Error {
 Every failure in this package.
 
 After a failure of one channel, such as `Error.ChannelClosed`, the connection and its other
-channels go on. [`Error.is_connection_lost`](https://infinitytmbots.github.io/amqp.blood/reference/error.html#error-is-connection-lost) tells when the whole connection is gone.
+channels go on. [`Error.is_connection_lost`](https://amqp.bloodpkgs.org/reference/error.html#error-is-connection-lost) tells when the whole connection is gone.
 
 ## Error.is_connection_lost
 
@@ -1255,7 +1255,7 @@ Why the server closed a channel or a connection.
 
 ---
 
-Source: https://infinitytmbots.github.io/amqp.blood/reference/fake.html
+Source: https://amqp.bloodpkgs.org/reference/fake.html
 
 # Fake
 
@@ -1265,7 +1265,7 @@ pub struct Fake { priv shared: std.sync.Shared<std.sync.Mutex<FakeState>> }
 
 A small message broker in memory. It needs no network and no RabbitMQ.
 
-Your code gets real [`Connection`](https://infinitytmbots.github.io/amqp.blood/reference/connection.html#connection)s to it, so channels, consumers and confirms behave as they do in
+Your code gets real [`Connection`](https://amqp.bloodpkgs.org/reference/connection.html#connection)s to it, so channels, consumers and confirms behave as they do in
 production. Queues, bindings, acknowledgements, prefetch limits and dead-lettering work, for
 `direct`, `fanout` and `topic` exchanges.
 
@@ -1325,7 +1325,7 @@ pub fn Fake.block(f: Fake, reason: str)
 ```
 
 Makes the server take no messages, as RabbitMQ does when it is short of memory, until
-[`Fake.unblock`](https://infinitytmbots.github.io/amqp.blood/reference/fake.html#fake-unblock).
+[`Fake.unblock`](https://amqp.bloodpkgs.org/reference/fake.html#fake-unblock).
 
 ## Fake.unblock
 
@@ -1351,7 +1351,7 @@ Close all connections to it first.
 
 ---
 
-Source: https://infinitytmbots.github.io/amqp.blood/reference/table.html
+Source: https://amqp.bloodpkgs.org/reference/table.html
 
 # Table
 
@@ -1461,7 +1461,7 @@ pub struct Field {
 }
 ```
 
-One named value of a [`Table`](https://infinitytmbots.github.io/amqp.blood/reference/table.html#table).
+One named value of a [`Table`](https://amqp.bloodpkgs.org/reference/table.html#table).
 
 ## ToValue
 
@@ -1471,11 +1471,11 @@ pub trait ToValue {
 }
 ```
 
-Types that can be a [`Value`](https://infinitytmbots.github.io/amqp.blood/reference/value.html#value).
+Types that can be a [`Value`](https://amqp.bloodpkgs.org/reference/value.html#value).
 
 ---
 
-Source: https://infinitytmbots.github.io/amqp.blood/reference/value.html
+Source: https://amqp.bloodpkgs.org/reference/value.html
 
 # Value
 
@@ -1504,7 +1504,7 @@ pub enum Value {
 }
 ```
 
-One value in a [`Table`](https://infinitytmbots.github.io/amqp.blood/reference/table.html#table), such as a message header.
+One value in a [`Table`](https://amqp.bloodpkgs.org/reference/table.html#table), such as a message header.
 
 These are the types RabbitMQ knows. Two values are equal when their types and contents match, so
 `1` as an `I32` isn't equal to `1` as an `I64`.
@@ -1533,7 +1533,7 @@ Any whole number. RabbitMQ and other clients pick the size themselves, so don't 
 
 ---
 
-Source: https://infinitytmbots.github.io/amqp.blood/reference/other-types.html
+Source: https://amqp.bloodpkgs.org/reference/other-types.html
 
 # Other types
 
@@ -1555,7 +1555,7 @@ host `/` is `%2F`. The options are RabbitMQ's: `heartbeat`, `connection_timeout`
 pub fn Config.validate(c: Config) fails { Error }
 ```
 
-Checks the settings. [`Connection.connect_with`](https://infinitytmbots.github.io/amqp.blood/reference/connection.html#connection-connect-with) does this for you.
+Checks the settings. [`Connection.connect_with`](https://amqp.bloodpkgs.org/reference/connection.html#connection-connect-with) does this for you.
 
 ## Config
 
@@ -1592,11 +1592,11 @@ pub struct Config {
 }
 ```
 
-Everything a [`Connection`](https://infinitytmbots.github.io/amqp.blood/reference/connection.html#connection) can be told. Every field has a default.
+Everything a [`Connection`](https://amqp.bloodpkgs.org/reference/connection.html#connection) can be told. Every field has a default.
 
 ---
 
-Source: https://infinitytmbots.github.io/amqp.blood/reference/package.html
+Source: https://amqp.bloodpkgs.org/reference/package.html
 
 # Package
 
@@ -1723,7 +1723,7 @@ pub struct Recovery {
 }
 ```
 
-How long [`with_recovery`](https://infinitytmbots.github.io/amqp.blood/reference/package.html#with-recovery) waits before it connects again.
+How long [`with_recovery`](https://amqp.bloodpkgs.org/reference/package.html#with-recovery) waits before it connects again.
 
 ## with_recovery
 
@@ -1744,4 +1744,4 @@ amqp.with_recovery(config, amqp.Recovery {}, { why, delay_ms => note(why, delay_
 `on_retry` hears why the connection was lost or couldn't be opened, and after how many
 milliseconds the next attempt starts. Returns what `session` returns with `.Ok`. Fails with errors
 that a new connection can't repair, such as a wrong password or a mistake on a channel: see
-[`Error.is_recoverable`](https://infinitytmbots.github.io/amqp.blood/reference/error.html#error-is-recoverable).
+[`Error.is_recoverable`](https://amqp.bloodpkgs.org/reference/error.html#error-is-recoverable).
