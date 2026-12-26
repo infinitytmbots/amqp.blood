@@ -11,7 +11,7 @@ A RabbitMQ client for the [Blood](https://blood-lang.org) programming language. 
 
 {: .warning }
 > Not for production yet. Blood is early pre-alpha, and its cryptography and TLS, which `amqps://` relies on, are unaudited.
-> This version is built and tested with Blood 0.0.21 and RabbitMQ 4.4.2 and 3.13.7.
+> This version is built and tested with Blood 0.0.23 and RabbitMQ 4.4.2 and 3.13.7.
 
 ## Install
 
@@ -30,7 +30,7 @@ Package {
     deps: [
         Dep {
             name: "amqp"
-            source: .Git { url: "https://github.com/infinitytmbots/amqp.blood", tag: "v0.1.0" }
+            source: .Git { url: "https://github.com/infinitytmbots/amqp.blood", tag: "v0.1.1" }
             caps: [.Clock, .Fs, .Net, .Random]
         }
     ]

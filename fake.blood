@@ -129,11 +129,8 @@ priv fn fake_say(mut line: FakeLine, mut out: std.bytes.Bytes, most: u64) -> Mov
         match s.broker.take_output(line.id, most, mut out) {
             .None => .Ended,
             .Some(0) => .Blocked,
-            .Some(n) => {
-                // There may be more, and no socket tells.
-                wake_lines(s)
-                .Bytes(n)
-            },
+            // There may be more, and nothing tells the poller, just like behind TLS.
+            .Some(n) => .Bytes(n),
         }
     }
 }

@@ -64,7 +64,7 @@ priv fn start(move link: Link, config: Config, deadline: u64) -> Connection need
             let now = std.sys.Clock.now()
             let state = State {
                 session: internal.session.Session.new(tuned.limits), wire, pump: .Some(pump), address, rx, out_at: 0, sent: 0, waiting: Vec.new_linear(), last_waiter: 0,
-                heartbeat_ns: tuned.heartbeat.to_u64() * SECOND, sent_at: now, heard_at: now, lapse: 0, full: false,
+                heartbeat_ns: tuned.heartbeat.to_u64() * SECOND, sent_at: now, heard_at: now, lapse: 0, full: false, more: false,
             }
             Connection { core: std.sync.Shared.new(Core { state: std.sync.Mutex.new(state), waker, timeout_ms: config.timeout_ms }) }
         },
