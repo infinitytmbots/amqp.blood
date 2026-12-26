@@ -35,6 +35,15 @@ start() {
     until_ready 1
 }
 
+# Waits until the test has connected. How long it takes to compile differs a lot between computers.
+until_connected() {
+    for ((i=0; i<300; i++)); do
+        if [[ -n $(docker exec "$container" rabbitmqctl -q --no-table-headers list_connections pid 2>/dev/null) ]]; then return 0; fi
+        sleep 1
+    done
+    return 1
+}
+
 case "$step" in
     plain)
         start 5672 </dev/null
@@ -45,7 +54,7 @@ case "$step" in
     alarm)
         start 5672 </dev/null
         docker exec "$container" rabbitmqctl set_vm_memory_high_watermark absolute 1MB
-        (sleep "${ALARM_SECONDS:-15}"; docker exec "$container" rabbitmqctl set_vm_memory_high_watermark 0.6 >/dev/null) &
+        (until_connected; sleep 5; docker exec "$container" rabbitmqctl set_vm_memory_high_watermark 0.6 >/dev/null) &
         AMQP_TEST_STEP=alarm AMQP_TEST_URL="amqp://127.0.0.1:$port" blood test --timeout 100 live_tests.blood -k 'memory alarm'
         wait
         ;;
@@ -71,9 +80,7 @@ CONF
         ;;
     restart)
         start 5672 </dev/null
-        # Compiles first, so that the server dies in the middle of the run.
-        blood test live_tests.blood >/dev/null
-        (sleep 4; docker kill -s KILL "$container" >/dev/null; sleep 2; docker start "$container" >/dev/null) &
+        (until_connected; sleep 1; docker kill -s KILL "$container" >/dev/null; sleep 2; docker start "$container" >/dev/null) &
         AMQP_TEST_STEP=restart AMQP_TEST_URL="amqp://127.0.0.1:$port" blood test --timeout 100 live_tests.blood -k 'server is killed' --show-output
         wait
         ;;
