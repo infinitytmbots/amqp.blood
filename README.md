@@ -10,7 +10,7 @@
 
 > [!WARNING]
 > **Not for production yet.** Blood is early pre-alpha, and its cryptography and TLS, which `amqps://` relies on, are unaudited.
-> This version is built and tested with Blood 0.0.21 and RabbitMQ 4.4.2 and 3.13.7.
+> This version is built and tested with Blood 0.0.23 and RabbitMQ 4.4.2 and 3.13.7.
 
 amqp is a library for the [Blood](https://github.com/anomalyco/blood) programming language. It speaks AMQP 0-9-1 with RabbitMQ's extensions: it declares queues and exchanges, publishes and consumes.
 
@@ -38,7 +38,7 @@ Package {
     deps: [
         Dep {
             name: "amqp"
-            source: .Git { url: "https://github.com/infinitytmbots/amqp.blood", tag: "v0.1.0" }
+            source: .Git { url: "https://github.com/infinitytmbots/amqp.blood", tag: "v0.1.1" }
             caps: [.Clock, .Fs, .Net, .Random]
         }
     ]
@@ -73,7 +73,7 @@ pub fn main() fails { std.sys.IoError, amqp.Error } {
 
 This prints `Hello, Blood!`.
 
-`blood pkg add github:infinitytmbots/amqp.blood@v0.1.0 --name amqp` prints the same lines to approve.
+`blood pkg add github:infinitytmbots/amqp.blood@v0.1.1 --name amqp` prints the same lines to approve.
 
 ## Examples
 

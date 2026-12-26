@@ -278,3 +278,20 @@ test "delivery and return logs omit application data" {
         }
     }
 }
+
+test "what has arrived is read to the end before waiting" {
+    provide { std.sys.Host } {
+        let fake = amqp.Fake.new()
+        defer fake.close()
+        let connection = fake.connect()?
+        defer connection.close()
+        let ch = connection.create_channel()?
+        defer ch.close()
+        ch.queue_declare("jobs")?
+        let body: Vec<u8> = [0u8 for _ in 0..100_000]
+        // More than is read in one go. The rest waits where the poller can't see it.
+        for _ in 0..40 { ch.publish("", "jobs", body)? }
+        let consumer = ch.consume("jobs", amqp.ConsumeOptions { no_ack: true })?
+        for _ in 0..40 { assert consumer.next_timeout(500)? is .Some(_) }
+    }
+}

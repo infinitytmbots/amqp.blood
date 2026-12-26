@@ -48,6 +48,8 @@ priv struct State {
     priv lapse: u64,
     /// Set while nothing is read because too many messages wait.
     priv full: bool,
+    /// More may have arrived than was read. With TLS it can wait in memory, where the poller can't see it.
+    priv more: bool,
 }
 
 priv struct Flag { priv shared: std.sync.Shared<std.sync.WaitFlag> }
@@ -172,6 +174,7 @@ priv fn bytes_queued(s: State) -> u64 { s.sent + s.session.out.len() - s.out_at 
 
 /// Reads and handles what has arrived. False once the server has closed the connection.
 priv fn State.read(mut s: State) -> bool needs { std.sys.Net, std.sys.Clock } fails { Error } {
+    s.more = false
     for _ in 0..READS {
         s.handle()?
         if s.session.ended is .Some(_) { return true }
@@ -182,6 +185,7 @@ priv fn State.read(mut s: State) -> bool needs { std.sys.Net, std.sys.Clock } fa
         }
     }
     s.handle()?
+    s.more = true
     true
 }
 
@@ -409,6 +413,7 @@ priv fn State.plan(mut s: State, mut pump: Pump, want: Want, deadline: u64, read
     if s.is_ready(want) { return .Done(true) }
     let now = std.sys.Clock.now()
     if now >= deadline { return .Done(false) }
+    if reading && s.more { return .Wait(0) }
     let interest = std.sys.Interest.empty()
     if reading { interest = interest.with(.Readable) }
     if !s.session.out.is_empty() || wire_has_backlog(s.wire) { interest = interest.with(.Writable) }
