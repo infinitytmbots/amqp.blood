@@ -102,10 +102,7 @@ priv fn log_in(mut link: Link, mut rx: std.bytes.Bytes, config: Config, deadline
         .Close(why) => fail .ConnectionClosed(why.clone()),
         _ => fail .Protocol("it doesn't start the login"),
     }
-    let response: Vec<u8> = [0]
-    response.append_move(std.bytes.of_str(config.username))
-    response.push(0)
-    response.append_move(std.bytes.of_str(config.password))
+    let response = std.text.into_bytes("\0${config.username}\0${config.password}").into_vec()
     say(mut link, .StartOk { client_properties: client_properties(config.connection_name), mechanism: "PLAIN", response, locale: "en_US" }, config, deadline, doing)?
 
     let .Some(second) = next_method(mut link, mut rx, config, deadline, doing)? else {
