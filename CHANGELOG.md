@@ -2,6 +2,11 @@
 
 Versions follow [Semantic Versioning](https://semver.org). Before 1.0, a minor version may contain breaking changes.
 
+## 0.1.2
+
+- Updated to Blood 0.0.25 and its TLS packages.
+- Login no longer copies the username and password into separate byte arrays. Reading numeric URL options also avoids a temporary copy.
+
 ## 0.1.1
 
 - For Blood 0.0.23.

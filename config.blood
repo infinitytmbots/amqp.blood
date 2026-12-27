@@ -118,7 +118,8 @@ priv fn decoded(text: str, part: str) -> str from {} fails { Error } {
 
 /// Digits only, or `.None`.
 priv fn parse_count(text: str) -> Option<u64> {
-    for b in std.bytes.of_str(text) { if !std.text.is_ascii_digit(b) { return .None } }
+    let digits: [u8] = text
+    for b in digits { if !std.text.is_ascii_digit(b) { return .None } }
     try { .Some(std.num.parse_u64(text)?) } catch { std.Malformed { .. } | std.Overflow { .. } => .None }
 }
 

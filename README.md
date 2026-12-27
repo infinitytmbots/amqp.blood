@@ -4,13 +4,13 @@
 
 **A RabbitMQ client for Blood.**
 
-[Documentation](https://infinitytmbots.github.io/amqp.blood/) · [Get started](#get-started) · [Examples](#examples) · [Reference](#reference) · [Security](#security) · [Limits](#limits) · [Changelog](CHANGELOG.md)
+[Documentation](https://amqp.bloodpkgs.org/) · [Get started](#get-started) · [Examples](#examples) · [Reference](#reference) · [Security](#security) · [Limits](#limits) · [Changelog](CHANGELOG.md)
 
 </div>
 
 > [!WARNING]
 > **Not for production yet.** Blood is early pre-alpha, and its cryptography and TLS, which `amqps://` relies on, are unaudited.
-> This version is built and tested with Blood 0.0.23 and RabbitMQ 4.4.2 and 3.13.7.
+> This version is built and tested with Blood 0.0.25 and RabbitMQ 4.4.2 and 3.13.7.
 
 amqp is a library for the [Blood](https://github.com/anomalyco/blood) programming language. It speaks AMQP 0-9-1 with RabbitMQ's extensions: it declares queues and exchanges, publishes and consumes.
 
@@ -38,7 +38,7 @@ Package {
     deps: [
         Dep {
             name: "amqp"
-            source: .Git { url: "https://github.com/infinitytmbots/amqp.blood", tag: "v0.1.1" }
+            source: .Git { url: "https://github.com/infinitytmbots/amqp.blood", tag: "v0.1.2" }
             caps: [.Clock, .Fs, .Net, .Random]
         }
     ]
@@ -73,7 +73,7 @@ pub fn main() fails { std.sys.IoError, amqp.Error } {
 
 This prints `Hello, Blood!`.
 
-`blood pkg add github:infinitytmbots/amqp.blood@v0.1.1 --name amqp` prints the same lines to approve.
+`blood pkg add github:infinitytmbots/amqp.blood@v0.1.2 --name amqp` prints the same lines to approve.
 
 ## Examples
 
@@ -202,7 +202,7 @@ test "an order reaches its queue" {
 }
 ```
 
-The fake routes, redelivers and dead-letters like RabbitMQ: this package runs the same tests on both. [Testing](https://infinitytmbots.github.io/amqp.blood/testing.html) lists what it leaves out.
+The fake routes, redelivers and dead-letters like RabbitMQ: this package runs the same tests on both. [Testing](https://amqp.bloodpkgs.org/testing.html) lists what it leaves out.
 
 ## Reference
 
@@ -224,7 +224,7 @@ The fake routes, redelivers and dead-letters like RabbitMQ: this package runs th
 | `tx_select`, `tx_commit`, `tx_rollback` | transactions |
 | `is_open`, `close` | |
 
-`Consumer` has `next`, `next_timeout`, `tag` and `is_cancelled`. The [reference](https://infinitytmbots.github.io/amqp.blood/reference/) has every type and field.
+`Consumer` has `next`, `next_timeout`, `tag` and `is_cancelled`. The [reference](https://amqp.bloodpkgs.org/reference/) has every type and field.
 
 ### Connection settings
 
@@ -261,7 +261,7 @@ Not built so far:
 
 Good to know:
 
-- RabbitMQ 4.3 and later treat `qos(count, true)`, the limit for a whole channel, as one for each consumer, and don't report it. `deprecated_features.permit.global_qos = true` in the server's configuration brings it back, but not for quorum queues. [More changes in RabbitMQ 4](https://infinitytmbots.github.io/amqp.blood/queues-and-exchanges.html#what-rabbitmq-4-changed).
+- RabbitMQ 4.3 and later treat `qos(count, true)`, the limit for a whole channel, as one for each consumer, and don't report it. `deprecated_features.permit.global_qos = true` in the server's configuration brings it back, but not for quorum queues. [More changes in RabbitMQ 4](https://amqp.bloodpkgs.org/queues-and-exchanges.html#what-rabbitmq-4-changed).
 - Tested on one server. Clusters, Windows and other AMQP 0-9-1 servers are unverified.
 - Looking up a host name can't be interrupted by a time limit.
 
@@ -278,7 +278,7 @@ Processor time that each client needs for a message of 200 bytes, in microsecond
 
 In messages per second, the server was the limit. This library was about level with `amqplib` and `amqp091-go`, except that `amqplib` was faster at publishing without confirms: 111,000 against 75,000. It collects small messages, while this library sends each one at once.
 
-Medians of five rounds with default settings, on an Apple M5 with Blood 0.0.20, Node 24.22, Go 1.26, Rust 1.97 and RabbitMQ 4.4.2 in Docker. The computer was busy with other work, so messages per second varied a lot. The processor time was similar in two runs. `bash bench/run.sh amqp://127.0.0.1:5672` repeats it.
+Medians of five rounds with default settings, on an Apple M4 Pro with Blood 0.0.20, Node 24.22, Go 1.26, Rust 1.97 and RabbitMQ 4.4.2 in Docker. The computer was busy with other work, so messages per second varied a lot. The processor time was similar in two runs. `bash bench/run.sh amqp://127.0.0.1:5672` repeats it.
 
 ## Testing
 

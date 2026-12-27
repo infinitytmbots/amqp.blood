@@ -12,7 +12,7 @@ tar --exclude .blood --exclude .git -C "$root" -cf - . | tar -C "$work/repo" -xf
 git -C "$work/repo" init -q
 git -C "$work/repo" add -A
 git -C "$work/repo" -c user.name=ci -c user.email=ci@example.invalid commit -qm copy
-git -C "$work/repo" tag v0.1.1
+git -C "$work/repo" tag v0.1.2
 cd "$work/app"
 python3 - "$root/README.md" "file://$work/repo" "$root/package.blood" "${AMQP_PORT:-5672}" <<'P'
 import re, sys
