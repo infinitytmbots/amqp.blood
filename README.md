@@ -2,6 +2,8 @@
 
 # amqp
 
+[![BloodPkg](https://bloodpkg.org/badge/infinitytmbots/amqp.blood.svg)](https://bloodpkg.org/pkg/infinitytmbots/amqp.blood/)
+
 **A RabbitMQ client for Blood.**
 
 [Documentation](https://amqp.bloodpkgs.org/) · [Get started](#get-started) · [Examples](#examples) · [Reference](#reference) · [Security](#security) · [Limits](#limits) · [Changelog](CHANGELOG.md)
