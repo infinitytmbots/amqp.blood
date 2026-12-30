@@ -16,6 +16,7 @@ nav_order: 9
 ```rust
 pub bundle Io = {
     std.sys.Net,
+    tls.Tls,
     std.sys.Dns,
     std.sys.Poll,
     std.sys.Clock,
@@ -27,7 +28,8 @@ pub bundle Io = {
 
 Everything a call to a server may use. Write `needs { amqp.Io }` on functions that make calls.
 
-`std.sys.Host` provides all of it.
+`std.sys.Host` provides all of it but `tls.Tls`. For that, add `tls.awslc.Sys, tls.awslc.Live`,
+`tls.Unaudited`, or `tls.Disabled` if nothing uses TLS.
 
 <h2 id="deliverymode">DeliveryMode</h2>
 

@@ -10,8 +10,8 @@ permalink: /
 A RabbitMQ client for the [Blood](https://blood-lang.org) programming language. It speaks AMQP 0-9-1, declares queues and exchanges, publishes with confirms, and consumes.
 
 {: .warning }
-> Not for production yet. Blood is early pre-alpha, and its cryptography and TLS, which `amqps://` relies on, are unaudited.
-> This version is built and tested with Blood 0.0.25 and RabbitMQ 4.4.2 and 3.13.7.
+> Not for production yet. Blood is early pre-alpha, and nobody has audited its TLS and cryptography, nor its bindings to AWS-LC.
+> This version is built and tested with Blood 0.0.28 and RabbitMQ 4.4.2 and 3.13.7.
 
 ## Install
 
@@ -27,17 +27,17 @@ Put this in your `package.blood`, then run `blood pkg lock`. The `caps` and `gra
 Package {
     name: "app"
     entry: "app.main"
+    toolchain: "0.0.28"
     deps: [
         Dep {
             name: "amqp"
-            source: .Git { url: "https://github.com/infinitytmbots/amqp.blood", tag: "v0.1.2" }
+            source: .Git { url: "https://github.com/infinitytmbots/amqp.blood", tag: "v0.2.0" }
             caps: [.Clock, .Fs, .Net, .Random]
         }
+        Dep { name: "tls", source: .Blood, caps: [.Fs] }
+        Dep { name: "tls.awslc", source: .Blood, allow_ffi: true, caps: [.Fs, .Random] }
     ]
-    grants: [
-        Grant { via: ["amqp", "tls"], caps: [.Fs] }
-        Grant { via: ["amqp", "tls.io"], caps: [.Fs, .Net] }
-    ]
+    grants: [Grant { source: .Blood, via: ["amqp", "tls.io"], caps: [.Fs, .Net] }]
 }
 ```
 
@@ -47,7 +47,7 @@ Package {
 namespace app
 
 pub fn main() fails { std.sys.IoError, amqp.Error } {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, tls.awslc.Sys, tls.awslc.Live } {
         let connection = amqp.Connection.connect("amqp://localhost")?
         defer connection.close()
         let channel = connection.create_channel()?
@@ -66,6 +66,16 @@ pub fn main() fails { std.sys.IoError, amqp.Error } {
 ```
 
 It prints `Hello, Blood!`.
+
+## Choose a TLS layer
+
+Your app chooses who does TLS, even if it only uses `amqp://`. The program above uses AWS-LC:
+
+| Layers to provide | |
+|---|---|
+| `tls.awslc.Sys, tls.awslc.Live` | [AWS-LC](https://github.com/aws/aws-lc), Amazon's TLS library in C. Doesn't build for musl or Windows on ARM. |
+| `tls.Unaudited` | Blood's own TLS. Leave out the dependency `tls.awslc`. |
+| `tls.Disabled` | Refuses `amqps://`. For tests, and apps that only use plain text. |
 
 ## Three things to know
 

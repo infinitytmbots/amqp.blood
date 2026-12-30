@@ -58,7 +58,7 @@ pub fn Consumer.is_cancelled(c: Consumer) -> bool {
 
 priv fn is_over(core: Core, id: u64, serial: u64, generation: u64) -> bool { core.state.with { mut s => s.session.is_over(id, serial, generation) } }
 
-priv fn next_of(ch: Channel, generation: u64, deadline: u64) -> internal.session.Next needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+priv fn next_of(ch: Channel, generation: u64, deadline: u64) -> internal.session.Next needs { std.sys.Net, tls.Tls, std.sys.Poll, std.sys.Clock } fails { Error } {
     let got: Result<internal.session.Next, Error> = ch.core.with { core => try await_delivery(core, ch.id, ch.serial, generation, deadline) }
     match move got {
         .Ok(next) => next,
@@ -66,7 +66,7 @@ priv fn next_of(ch: Channel, generation: u64, deadline: u64) -> internal.session
     }
 }
 
-priv fn await_delivery(core: Core, id: u64, serial: u64, generation: u64, deadline: u64) -> internal.session.Next needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+priv fn await_delivery(core: Core, id: u64, serial: u64, generation: u64, deadline: u64) -> internal.session.Next needs { std.sys.Net, tls.Tls, std.sys.Poll, std.sys.Clock } fails { Error } {
     loop {
         let (got, after) = core.state.with { mut s => (try s.session.next_delivery(id, serial, generation), news(mut s)) }
         core_tell(core, move after)
@@ -91,7 +91,7 @@ pub fn Channel.next_event(ch: Channel, wait_ms: u64) -> Option<ChannelEvent> nee
     }
 }
 
-priv fn await_any(core: Core, id: u64, serial: u64, deadline: u64) -> Option<ChannelEvent> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+priv fn await_any(core: Core, id: u64, serial: u64, deadline: u64) -> Option<ChannelEvent> needs { std.sys.Net, tls.Tls, std.sys.Poll, std.sys.Clock } fails { Error } {
     loop {
         let (got, after) = core.state.with { mut s => (try s.session.next_event(id, serial), news(mut s)) }
         core_tell(core, move after)
@@ -153,7 +153,7 @@ priv fn Channel.answer(ch: Channel, message: Delivery, m: internal.wire.Method) 
     if told is .Err(e) { fail e.clone() }
 }
 
-priv fn tell(core: Core, id: u64, serial: u64, m: internal.wire.Method) -> Result<(), Error> needs { std.sys.Net, std.sys.Clock } {
+priv fn tell(core: Core, id: u64, serial: u64, m: internal.wire.Method) -> Result<(), Error> needs { std.sys.Net, tls.Tls, std.sys.Clock } {
     let (told, after) = core.state.with { mut s =>
         let told = try s.session.tell(id, serial, m)
         flush_or_give_up(mut s)

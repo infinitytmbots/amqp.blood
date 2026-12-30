@@ -71,6 +71,7 @@ priv fn tls_error(address: Address, e: tls.Error) -> Error {
         .Io { fault } => io_error(address, fault),
         .Truncated { .. } => network(address, "the server closed the connection"),
         .Cert { fault, .. } => .Tls { address: "$address", reason: certificate_fault(fault) },
+        .Disabled => .Tls { address: "$address", reason: "the app provides tls.Disabled, which refuses TLS" },
         other => .Tls { address: "$address", reason: std.text.show(other) },
     }
 }
@@ -110,13 +111,13 @@ priv fn dial(a: Address, deadline: u64) -> std.os.Fd needs { std.sys.Net, std.sy
 
 /// Opens a connection, with TLS if `roots` says which certificates to trust.
 priv fn open_link(a: Address, roots: Option<tls.TrustStore>, deadline: u64) -> Link
-    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+    needs { std.sys.Net, tls.Tls, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
     link_from_fd(a, move dial(a, deadline)?, roots, deadline)?
 }
 
 /// Takes over a connected socket. Closes it on failure.
 priv fn link_from_fd(a: Address, move fd: std.os.Fd, roots: Option<tls.TrustStore>, deadline: u64) -> Link
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+    needs { std.sys.Net, tls.Tls, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
     let (ready, poll) = watch(a, move fd)?
     let .Some(trust) = roots else {
         return Link { wire: .Plain { fd: ready }, pump: new_pump(move poll), address: a.clone() }
@@ -165,7 +166,7 @@ priv fn handshake(
     mut poll: std.sys.Poller,
     mut events: Vec<std.sys.PollEvent>,
     deadline: u64,
-) -> tls.io.Stream needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+) -> tls.io.Stream needs { std.sys.Net, tls.Tls, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
     let seed: [u8; 32] = [0u8; 32]
     defer std.mem.volatile_zero(mut seed)
     let filled: Result<(), Error> = try { fill_random(mut seed)?; .Ok(()) } catch { e => .Err(e) }
@@ -174,8 +175,9 @@ priv fn handshake(
         fail e
     }
     let config = tls.ClientConfig { server_name: server_name(a), roots: roots.clone() }
-    loop (hs: tls.io.Handshake = tls.io.Handshake.client_manual(config, move fd, seed, std.sys.Clock.wall())) {
-        // `advance` closes the socket itself when it fails.
+    // `client_manual` and `advance` close the socket themselves when they fail.
+    let first = try { tls.io.Handshake.client_manual(config, move fd, seed, std.sys.Clock.wall())? } catch { e => fail tls_error(a, e) }
+    loop (hs: tls.io.Handshake = move first) {
         let step = try { hs.advance()? } catch { e => fail tls_error(a, e) }
         match move step {
             .Open { stream } => break stream,
@@ -232,7 +234,7 @@ priv fn would_block(e: std.sys.IoError) -> bool {
 }
 
 /// Sends what the stream takes right now.
-priv fn wire_push(mut w: Wire, address: Address, data: [u8]) -> Moved needs { std.sys.Net } fails { Error } {
+priv fn wire_push(mut w: Wire, address: Address, data: [u8]) -> Moved needs { std.sys.Net, tls.Tls } fails { Error } {
     match move w {
         .Hung => {
             w = .Hung
@@ -285,7 +287,7 @@ priv fn wire_push(mut w: Wire, address: Address, data: [u8]) -> Moved needs { st
 priv fn wire_has_backlog(w: Wire) -> bool { if w is .Tls { stream } { stream.wants_write() } else { false } }
 
 /// Reads what has already arrived onto the end of `out`. A TLS record may bring more than `most`.
-priv fn wire_pull(mut w: Wire, address: Address, mut out: std.bytes.Bytes, most: u64) -> Moved needs { std.sys.Net } fails { Error } {
+priv fn wire_pull(mut w: Wire, address: Address, mut out: std.bytes.Bytes, most: u64) -> Moved needs { std.sys.Net, tls.Tls } fails { Error } {
     match move w {
         .Hung => {
             w = .Hung
@@ -335,7 +337,7 @@ priv fn wire_arm(w: Wire, mut pump: Pump, address: Address, want: std.sys.Intere
     pump.watching = want
 }
 
-priv fn close_wire(move w: Wire) needs { std.sys.Net } {
+priv fn close_wire(move w: Wire) needs { std.sys.Net, tls.Tls } {
     match move w {
         .Hung => (),
         .Fake { line } => fake_hang_up(move line),
@@ -349,7 +351,7 @@ priv fn close_pump(move p: Pump) needs { std.sys.Poll } {
     close_poll(mut poll)
 }
 
-priv fn close_link(move l: Link) needs { std.sys.Net, std.sys.Poll } {
+priv fn close_link(move l: Link) needs { std.sys.Net, tls.Tls, std.sys.Poll } {
     let Link { wire, pump, .. } = move l
     close_wire(move wire)
     close_pump(move pump)
@@ -370,7 +372,7 @@ priv fn Link.wait(mut l: Link, ready: std.sys.InterestFlag, deadline: u64, doing
 }
 
 /// Sends all of `data`.
-priv fn link_write(mut l: Link, data: [u8], deadline: u64, doing: str) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+priv fn link_write(mut l: Link, data: [u8], deadline: u64, doing: str) needs { std.sys.Net, tls.Tls, std.sys.Poll, std.sys.Clock } fails { Error } {
     let at: u64 = 0
     loop {
         match wire_push(mut l.wire, l.address, data[at..])? {
@@ -385,7 +387,7 @@ priv fn link_write(mut l: Link, data: [u8], deadline: u64, doing: str) needs { s
 }
 
 /// Reads at least one byte onto the end of `out`. `false` means the server has closed the connection.
-priv fn link_read(mut l: Link, mut out: std.bytes.Bytes, most: u64, deadline: u64, doing: str) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+priv fn link_read(mut l: Link, mut out: std.bytes.Bytes, most: u64, deadline: u64, doing: str) -> bool needs { std.sys.Net, tls.Tls, std.sys.Poll, std.sys.Clock } fails { Error } {
     loop {
         match wire_pull(mut l.wire, l.address, mut out, most)? {
             .Bytes(_) => return true,

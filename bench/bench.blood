@@ -58,7 +58,7 @@ fn work(ch: amqp.Channel, task: str, n: u64, body: Vec<u8>) -> u64 needs { amqp.
 }
 
 pub fn main() fails { std.sys.IoError, amqp.Error, std.Malformed, std.Overflow } {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, tls.Disabled } {
         let args = std.os.args()
         let connection = amqp.Connection.connect(args[0])?
         defer connection.close()

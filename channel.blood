@@ -84,7 +84,7 @@ pub struct ConsumeOptions {
 // ---- Calls ----
 
 /// Makes a call that the server answers. `doing` completes "timed out ..".
-priv fn channel_ask(ch: Channel, m: internal.wire.Method, doing: str) -> internal.session.Call needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+priv fn channel_ask(ch: Channel, m: internal.wire.Method, doing: str) -> internal.session.Call needs { std.sys.Net, tls.Tls, std.sys.Poll, std.sys.Clock } fails { Error } {
     let answer: Result<internal.session.Call, Error> = ch.core.with { core => try ask(core, ch.id, ch.serial, m, doing) }
     match move answer {
         .Ok(call) => call,
@@ -92,7 +92,7 @@ priv fn channel_ask(ch: Channel, m: internal.wire.Method, doing: str) -> interna
     }
 }
 
-priv fn ask(core: Core, id: u64, serial: u64, m: internal.wire.Method, doing: str) -> internal.session.Call needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+priv fn ask(core: Core, id: u64, serial: u64, m: internal.wire.Method, doing: str) -> internal.session.Call needs { std.sys.Net, tls.Tls, std.sys.Poll, std.sys.Clock } fails { Error } {
     let deadline = core_deadline(core)
     loop {
         let (asked, after) = core.state.with { mut s =>
@@ -130,7 +130,7 @@ priv fn ask(core: Core, id: u64, serial: u64, m: internal.wire.Method, doing: st
 }
 
 /// Like [[channel_ask]], for the calls that are answered with a method.
-priv fn channel_call(ch: Channel, m: internal.wire.Method, doing: str) -> internal.wire.Method needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+priv fn channel_call(ch: Channel, m: internal.wire.Method, doing: str) -> internal.wire.Method needs { std.sys.Net, tls.Tls, std.sys.Poll, std.sys.Clock } fails { Error } {
     match move channel_ask(ch, m, doing)? {
         .Answered(answer) => answer,
         _ => fail .Protocol("a message instead of an answer"),
@@ -138,7 +138,7 @@ priv fn channel_call(ch: Channel, m: internal.wire.Method, doing: str) -> intern
 }
 
 /// Starts to close the channel. True if the server has yet to agree.
-priv fn shut(core: Core, id: u64, serial: u64, why: Error) -> bool needs { std.sys.Net, std.sys.Clock } {
+priv fn shut(core: Core, id: u64, serial: u64, why: Error) -> bool needs { std.sys.Net, tls.Tls, std.sys.Clock } {
     let (waits, after) = core.state.with { mut s =>
         let waits = s.session.close_channel(id, serial, why)
         flush_or_give_up(mut s)
@@ -155,7 +155,7 @@ pub fn Channel.close(move ch: Channel) needs { Io } {
     release_core(move shared)
 }
 
-priv fn leave_channel(core: Core, id: u64, serial: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+priv fn leave_channel(core: Core, id: u64, serial: u64) needs { std.sys.Net, tls.Tls, std.sys.Poll, std.sys.Clock } {
     if shut(core, id, serial, .Closed("the channel is closed")) {
         let _ = core_wait(core, .Shut { id }, std.num.min(core_deadline(core), std.sys.Clock.now() + CLOSE_NS)) ?? false
     }

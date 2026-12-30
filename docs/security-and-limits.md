@@ -7,7 +7,7 @@ nav_order: 9
 # Security and limits
 
 {: .warning }
-> Not for production yet. Blood is early pre-alpha, and its cryptography and TLS are unaudited.
+> Not for production yet. Blood is early pre-alpha, and nobody has audited its TLS and cryptography, nor its bindings to AWS-LC.
 
 ## Security
 
@@ -36,6 +36,7 @@ Not built so far:
 
 Good to know:
 
+- **Very busy connections with `tls.awslc`.** It never renews the keys of a connection, and with AES-GCM, TLS 1.3 allows [about 24 million records](https://www.rfc-editor.org/rfc/rfc8446.html#section-5.5) per key. Open a new connection before you have sent that many. A record holds up to 16 KiB, so a small message takes one and a message of 1 MiB takes 65. Acknowledgements and heartbeats count, too. `tls.Unaudited` renews its keys by itself.
 - Tested with RabbitMQ 4.4.2 and 3.13.7 on one server. Clusters, Windows and other AMQP 0-9-1 servers are unverified.
 - Looking up a host name can't be interrupted by a time limit.
 - Text that isn't valid UTF-8, such as a routing key of raw bytes, has the bad parts replaced with U+FFFD.
