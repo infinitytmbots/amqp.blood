@@ -3,7 +3,7 @@
 namespace amqp.tests
 
 test "live: closing twice, late calls and foreign messages are harmless" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, tls.Unaudited } {
         let .Some(connection) = move live()? else { return }
         errdefer connection.close()
         let a = connection.create_channel()?
@@ -23,7 +23,7 @@ test "live: closing twice, late calls and foreign messages are harmless" {
 }
 
 test "live: the server can refuse messages" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, tls.Unaudited } {
         let .Some(connection) = move live()? else { return }
         defer connection.close()
         let ch = connection.create_channel()?
@@ -40,7 +40,7 @@ test "live: the server can refuse messages" {
 }
 
 test "live: transactions" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, tls.Unaudited } {
         let .Some(connection) = move live()? else { return }
         defer connection.close()
         let ch = connection.create_channel()?
@@ -75,7 +75,7 @@ fn refuse_logins(url: str) needs { amqp.Io, std.test.Asserts } fails { amqp.Erro
 }
 
 test "live: wrong logins and virtual hosts are told apart" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, tls.Unaudited } {
         // Nothing listens there, with or without a server.
         assert login_error(amqp.Config { host: "127.0.0.1", port: 1 }) is .Some(.Network { .. })
         if std.sys.Env.var("AMQP_TEST_URL") is .Some(url) { refuse_logins(url)? }
@@ -108,7 +108,7 @@ fn ask_in_parallel(connection: amqp.Connection, inbox: str) needs { amqp.Io, std
 }
 
 test "live: many tasks share one connection" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, tls.Unaudited, std.tasks.PoolTasks } {
         let .Some(connection) = move live()? else { return }
         defer connection.close()
         let server = connection.create_channel()?
@@ -123,7 +123,7 @@ test "live: many tasks share one connection" {
 priv fn is_step(name: str) -> bool needs { std.sys.Env } { std.sys.Env.var("AMQP_TEST_STEP") == .Some(name.clone()) }
 
 test "live: a memory alarm blocks publishing, and is announced" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, tls.Unaudited } {
         if !is_step("alarm") { return }
         let config = amqp.Config.from_url(std.sys.Env.var("AMQP_TEST_URL") ?? "")?
         let connection = amqp.Connection.connect_with(amqp.Config { timeout_ms: 1500, ..config })?
@@ -152,7 +152,7 @@ priv fn tls_reason(config: amqp.Config) -> str needs { amqp.Io } {
 }
 
 test "live: TLS checks who the server is" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, tls.Unaudited } {
         if !is_step("tls") { return }
         let config = amqp.Config.from_url(std.sys.Env.var("AMQP_TEST_URL") ?? "")?
         assert config.tls && config.host == "localhost"
@@ -199,7 +199,7 @@ fn count_through_restart(connection: amqp.Connection, mut next: u64, mut seen: S
 }
 
 test "live: nothing confirmed is lost when the server is killed" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, tls.Unaudited } {
         if !is_step("restart") { return }
         let next: u64 = 0
         let seen: Set<str> = Set.new()
@@ -250,7 +250,7 @@ fn stress(connection: amqp.Connection) -> Vec<str> needs { amqp.Io, std.tasks.Ta
 }
 
 test "live: tasks can share channels and consumers" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, tls.Unaudited, std.tasks.PoolTasks } {
         let .Some(connection) = move live()? else { return }
         defer connection.close()
         let got = stress(connection)?
@@ -261,7 +261,7 @@ test "live: tasks can share channels and consumers" {
 }
 
 test "live: a quorum queue gives up on a message after its delivery limit" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, tls.Unaudited } {
         let .Some(connection) = move live()? else { return }
         defer connection.close()
         let ch = connection.create_channel()?
@@ -290,7 +290,7 @@ test "live: a quorum queue gives up on a message after its delivery limit" {
 }
 
 test "live: a consumer that holds a message for too long is cancelled" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, tls.Unaudited } {
         // Only RabbitMQ 4.3 and later do this.
         if std.sys.Env.var("AMQP_TEST_CONSUMER_TIMEOUT") is .None { return }
         let .Some(connection) = move live()? else { return }
@@ -309,7 +309,7 @@ test "live: a consumer that holds a message for too long is cancelled" {
 }
 
 test "live: reusing a tag does not revive the cancelled consumer" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, tls.Unaudited } {
         let .Some(conn) = move live()? else { return }
         defer conn.close()
         let ch = conn.create_confirm_channel()?
@@ -328,7 +328,7 @@ test "live: reusing a tag does not revive the cancelled consumer" {
 }
 
 test "live: a refused publish stays refused even when another queue accepted it" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, tls.Unaudited } {
         let .Some(conn) = move live()? else { return }
         defer conn.close()
         let ch = conn.create_confirm_channel()?

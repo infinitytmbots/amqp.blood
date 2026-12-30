@@ -37,7 +37,7 @@ priv enum Sending {
 }
 
 priv fn send(core: Core, id: u64, serial: u64, exchange: str, routing_key: str, body: [u8], properties: Properties, mandatory: bool) -> u64
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    needs { std.sys.Net, tls.Tls, std.sys.Poll, std.sys.Clock } fails { Error } {
     let deadline = core_deadline(core)
     let m = internal.wire.Method.Publish { exchange: exchange.clone(), routing_key: routing_key.clone(), mandatory }
     loop {
@@ -60,7 +60,7 @@ priv fn send(core: Core, id: u64, serial: u64, exchange: str, routing_key: str, 
 /// Why the connection ended before the stream got to `end`, if it did.
 priv fn lost_before(core: Core, end: u64) -> Option<Error> { core.state.with { mut s => if s.sent < end { s.session.ended.clone() } else { Option<Error>.None } } }
 
-priv fn try_send(mut s: State, id: u64, serial: u64, m: internal.wire.Method, p: Properties, body: [u8]) -> Sending needs { std.sys.Net, std.sys.Clock } {
+priv fn try_send(mut s: State, id: u64, serial: u64, m: internal.wire.Method, p: Properties, body: [u8]) -> Sending needs { std.sys.Net, tls.Tls, std.sys.Clock } {
     if (try s.session.check(id, serial)) is .Err(e) { return .Failed(e.clone()) }
     if s.session.refuses(id) is .Some(reason) { return .Refused { reason: reason.clone() } }
     if s.session.out.len() > MAX_QUEUED { return .Full { end: bytes_queued(s) } }
@@ -97,7 +97,7 @@ priv fn Channel.await_confirms(ch: Channel, requested: Option<u64>) needs { Io }
     if done is .Err(e) { fail e.clone() }
 }
 
-priv fn confirmed(core: Core, id: u64, serial: u64, requested: Option<u64>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+priv fn confirmed(core: Core, id: u64, serial: u64, requested: Option<u64>) needs { std.sys.Net, tls.Tls, std.sys.Poll, std.sys.Clock } fails { Error } {
     let tag = core.state.with { mut s => try s.session.confirm_target(id, serial, requested) }?
     let all = requested.is_none()
     let _ = core_wait(core, .Confirm { id, serial, tag, all }, core_deadline(core))?

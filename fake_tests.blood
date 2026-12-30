@@ -3,7 +3,7 @@
 namespace amqp.tests
 
 test "the fake counts what waits and what is open" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, tls.Disabled } {
         let fake = amqp.Fake.new()
         defer fake.close()
         let connection = fake.connect()?
@@ -19,7 +19,7 @@ test "the fake counts what waits and what is open" {
 }
 
 test "the fake breaks connections, and keeps its queues" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, tls.Disabled } {
         let fake = amqp.Fake.new()
         defer fake.close()
         let first = fake.connect()?
@@ -45,7 +45,7 @@ test "the fake breaks connections, and keeps its queues" {
 }
 
 test "a blocked server refuses messages, and says when it is over" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, tls.Disabled } {
         let fake = amqp.Fake.new()
         defer fake.close()
         let connection = fake.connect()?
@@ -70,7 +70,7 @@ fn unblock_later(fake: amqp.Fake) needs { std.sys.Clock } {
 }
 
 test "publishing waits for a blocked server, but not for ever" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, tls.Disabled, std.tasks.PoolTasks } {
         let fake = amqp.Fake.new()
         defer fake.close()
         let connection = fake.connect()?
@@ -93,7 +93,7 @@ test "publishing waits for a blocked server, but not for ever" {
 }
 
 test "the fake can refuse messages" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, tls.Disabled } {
         let fake = amqp.Fake.new()
         defer fake.close()
         let connection = fake.connect()?
@@ -115,7 +115,7 @@ test "the fake can refuse messages" {
 }
 
 test "what the fake doesn't have is refused, not ignored" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, tls.Disabled } {
         let fake = amqp.Fake.new()
         defer fake.close()
         for i in 0..2 {
@@ -140,7 +140,7 @@ test "topic patterns" {
 }
 
 test "consumers take turns, unless only one may be active" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, tls.Disabled } {
         let fake = amqp.Fake.new()
         defer fake.close()
         let connection = fake.connect()?
@@ -161,7 +161,7 @@ test "consumers take turns, unless only one may be active" {
 }
 
 test "the numbers of closed channels are used again" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, tls.Disabled } {
         let fake = amqp.Fake.new()
         defer fake.close()
         let connection = fake.connect()?
@@ -204,7 +204,7 @@ fn run_and_fetch(connection: amqp.Connection) -> u64 needs { amqp.Io, std.tasks.
 }
 
 test "a consumer that falls far behind still gets everything" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, tls.Disabled, std.tasks.PoolTasks } {
         let fake = amqp.Fake.new()
         defer fake.close()
         let connection = fake.connect()?
@@ -214,7 +214,7 @@ test "a consumer that falls far behind still gets everything" {
 }
 
 test "a reused consumer tag keeps the old inbox and acknowledgement mode separate" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, tls.Disabled } {
         let fake = amqp.Fake.new()
         defer fake.close()
         let conn = fake.connect()?
@@ -237,7 +237,7 @@ test "a reused consumer tag keeps the old inbox and acknowledgement mode separat
 }
 
 test "waiting requires confirms and a valid publish number" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, tls.Disabled } {
         let fake = amqp.Fake.new()
         defer fake.close()
         let conn = fake.connect()?
@@ -259,7 +259,7 @@ test "waiting requires confirms and a valid publish number" {
 }
 
 test "delivery and return logs omit application data" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, tls.Disabled } {
         let fake = amqp.Fake.new()
         defer fake.close()
         let conn = fake.connect()?
@@ -280,7 +280,7 @@ test "delivery and return logs omit application data" {
 }
 
 test "what has arrived is read to the end before waiting" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, tls.Disabled } {
         let fake = amqp.Fake.new()
         defer fake.close()
         let connection = fake.connect()?
@@ -293,5 +293,20 @@ test "what has arrived is read to the end before waiting" {
         for _ in 0..40 { ch.publish("", "jobs", body)? }
         let consumer = ch.consume("jobs", amqp.ConsumeOptions { no_ack: true })?
         for _ in 0..40 { assert consumer.next_timeout(500)? is .Some(_) }
+    }
+}
+
+test "an app that provides tls.Disabled hears that when it asks for TLS" {
+    provide { std.sys.Host, tls.Disabled } {
+        let server = new_proxy(1)?
+        defer close_proxy(move server)
+        let config = amqp.Config { host: "127.0.0.1", port: server.port, tls: true }
+        match (try amqp.Connection.connect_with(config)) {
+            .Ok(connection) => {
+                connection.close()
+                assert false
+            },
+            .Err(e) => assert e is .Tls { reason, .. } && reason.contains("tls.Disabled"),
+        }
     }
 }

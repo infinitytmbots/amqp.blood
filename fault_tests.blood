@@ -82,7 +82,7 @@ fn refuses_channels(c: amqp.Connection) -> bool needs { amqp.Io } {
 }
 
 test "live: messages come again if the connection breaks before they are acknowledged" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, tls.Unaudited, std.tasks.PoolTasks } {
         let .Some(base) = base_config()? else { return }
         let p = new_proxy(base.port)?
         defer close_proxy(move p)
@@ -126,7 +126,7 @@ fn cut_while_unconfirmed(p: Proxy, base: amqp.Config) needs { amqp.Io } fails { 
 }
 
 test "live: what isn't confirmed is known after the connection breaks" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, tls.Unaudited, std.tasks.PoolTasks } {
         let .Some(base) = base_config()? else { return }
         let p = new_proxy(base.port)?
         defer close_proxy(move p)
@@ -152,7 +152,7 @@ fn notice_silence(p: Proxy, base: amqp.Config) needs { amqp.Io } fails { amqp.Er
 }
 
 test "live: a silent server is noticed" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, tls.Unaudited, std.tasks.PoolTasks } {
         let .Some(base) = base_config()? else { return }
         let p = new_proxy(base.port)?
         defer close_proxy(move p)
@@ -177,7 +177,7 @@ fn give_up_waiting(p: Proxy, base: amqp.Config) needs { amqp.Io } fails { amqp.E
 }
 
 test "live: a call that takes too long closes its channel only" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, tls.Unaudited, std.tasks.PoolTasks } {
         let .Some(base) = base_config()? else { return }
         let p = new_proxy(base.port)?
         defer close_proxy(move p)
@@ -221,7 +221,7 @@ fn recover_often(p: Proxy, base: amqp.Config) needs { amqp.Io } fails { amqp.Err
 }
 
 test "live: recovery connects again and sets everything up again" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, tls.Unaudited, std.tasks.PoolTasks } {
         let .Some(base) = base_config()? else { return }
         let p = new_proxy(base.port)?
         defer close_proxy(move p)
@@ -241,7 +241,7 @@ fn be_slow(connection: amqp.Connection) needs { amqp.Io } fails { amqp.Error } {
 }
 
 test "live: a task that runs the connection keeps it open during slow work" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, tls.Unaudited, std.tasks.PoolTasks } {
         let .Some(base) = base_config()? else { return }
         let connection = amqp.Connection.connect_with(amqp.Config { heartbeat: 1, ..base.clone() })?
         defer connection.close()

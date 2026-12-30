@@ -1,6 +1,6 @@
 /// A RabbitMQ client that speaks AMQP 0-9-1.
 ///
-/// Blood is pre-alpha, and its cryptography and TLS are unaudited, so this package isn't for
+/// Blood is pre-alpha, and nobody has audited its TLS and cryptography, so this package isn't for
 /// production yet.
 ///
 /// - [[Connection]] connects and logs in.
@@ -14,9 +14,11 @@ namespace amqp
 
 /// Everything a call to a server may use. Write `needs { amqp.Io }` on functions that make calls.
 ///
-/// `std.sys.Host` provides all of it.
+/// `std.sys.Host` provides all of it but `tls.Tls`. For that, add `tls.awslc.Sys, tls.awslc.Live`,
+/// `tls.Unaudited`, or `tls.Disabled` if nothing uses TLS.
 pub bundle Io = {
     std.sys.Net,
+    tls.Tls,
     std.sys.Dns,
     std.sys.Poll,
     std.sys.Clock,
@@ -26,4 +28,4 @@ pub bundle Io = {
 }
 
 /// This package's version, as servers see it.
-priv const VERSION: str = "0.1.2"
+priv const VERSION: str = "0.2.0"

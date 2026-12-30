@@ -93,7 +93,7 @@ priv fn lower(server: u64, client: u64) -> u64 { if server == 0 { client } else 
 
 /// Goes through AMQP's opening steps.
 priv fn log_in(mut link: Link, mut rx: std.bytes.Bytes, config: Config, deadline: u64) -> Tuned
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    needs { std.sys.Net, tls.Tls, std.sys.Poll, std.sys.Clock } fails { Error } {
     let doing = "logging in to ${link.address}"
     link_write(mut link, internal.wire.PROTOCOL_HEADER, deadline, doing)?
     let .Some(first) = next_method(mut link, mut rx, config, deadline, doing)? else { fail network(link.address, "the server closed the connection") }
@@ -139,7 +139,7 @@ priv fn log_in(mut link: Link, mut rx: std.bytes.Bytes, config: Config, deadline
     }
 }
 
-priv fn say(mut link: Link, m: internal.wire.Method, config: Config, deadline: u64, doing: str) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+priv fn say(mut link: Link, m: internal.wire.Method, config: Config, deadline: u64, doing: str) needs { std.sys.Net, tls.Tls, std.sys.Poll, std.sys.Clock } fails { Error } {
     let out = std.bytes.Bytes.new()
     internal.wire.write_method(mut out, 0, m, config.frame_max.to_u64())?
     link_write(mut link, out, deadline, doing)?
@@ -147,7 +147,7 @@ priv fn say(mut link: Link, m: internal.wire.Method, config: Config, deadline: u
 
 /// The next method during login. `.None` if the server has hung up.
 priv fn next_method(mut link: Link, mut rx: std.bytes.Bytes, config: Config, deadline: u64, doing: str) -> Option<internal.wire.Method>
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    needs { std.sys.Net, tls.Tls, std.sys.Poll, std.sys.Clock } fails { Error } {
     loop {
         if internal.wire.next_frame(rx, 0, config.frame_max.to_u64())? is .Some(f) {
             if f.kind == internal.wire.FRAME_HEARTBEAT {
@@ -207,7 +207,7 @@ pub fn Connection.next_event(c: Connection, wait_ms: u64) -> Option<ConnectionEv
     }
 }
 
-priv fn await_event(core: Core, deadline: u64) -> Option<ConnectionEvent> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+priv fn await_event(core: Core, deadline: u64) -> Option<ConnectionEvent> needs { std.sys.Net, tls.Tls, std.sys.Poll, std.sys.Clock } fails { Error } {
     loop {
         let found: Result<Option<ConnectionEvent>, Error> = core.state.with { mut s =>
             if s.session.events.pop_front() is .Some(event) { .Ok(.Some(event)) } else if s.session.ended is .Some(e) { .Err(e.clone()) } else { .Ok(.None) }
@@ -252,14 +252,14 @@ pub fn Connection.close(move c: Connection) needs { Io } {
     release_core(move core)
 }
 
-priv fn say_goodbye(core: Core) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+priv fn say_goodbye(core: Core) needs { std.sys.Net, tls.Tls, std.sys.Poll, std.sys.Clock } {
     let deadline = std.num.min(core_deadline(core), std.sys.Clock.now() + CLOSE_NS)
     core_tell(core, move core.state.with({ mut s => ask_to_close(mut s); news(mut s) }))
     let _ = core_wait(core, .End, deadline) ?? false
     core_tell(core, move core.state.with({ mut s => hang_up(mut s); news(mut s) }))
 }
 
-priv fn ask_to_close(mut s: State) needs { std.sys.Net, std.sys.Clock } {
+priv fn ask_to_close(mut s: State) needs { std.sys.Net, tls.Tls, std.sys.Clock } {
     // A server that takes no messages doesn't read this either.
     if s.session.ended is .Some(_) || s.session.blocked is .Some(_) { return }
     internal.wire.write_method(mut s.session.out, 0, .Close(CloseReason { code: 200, text: "Goodbye" }), s.session.limits.frame_max) ?? ()

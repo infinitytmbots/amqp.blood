@@ -94,7 +94,7 @@ fn listen(channel: amqp.Channel, pattern: str) -> amqp.Consumer from { channel }
 }
 
 test "names are published in parallel" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, tls.Disabled, std.tasks.PoolTasks } {
         let fake = amqp.Fake.new()
         defer fake.close()
         let connection = fake.connect()?
@@ -108,7 +108,7 @@ test "names are published in parallel" {
 }
 
 test "the retry list includes refusals and unsent orders" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, tls.Disabled } {
         let fake = amqp.Fake.new()
         defer fake.close()
         let connection = fake.connect()?
@@ -126,7 +126,7 @@ test "the retry list includes refusals and unsent orders" {
 }
 
 test "one task serves many queues, and several tasks serve one" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, tls.Disabled, std.tasks.PoolTasks } {
         let fake = amqp.Fake.new()
         defer fake.close()
         let connection = fake.connect()?

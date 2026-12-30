@@ -4,6 +4,12 @@
 # starts, or the port in AMQP_PORT.
 set -euo pipefail
 root=$(cd "$(dirname "$0")/../.." && pwd)
+version=$(sed -nE 's/^ *version: "([^"]+)".*/\1/p' "$root/package.blood")
+toolchain=$(grep -E '^ *toolchain: ' "$root/package.blood")
+# Without it, the example fails for whoever has another Blood. CI has only this one, and wouldn't notice.
+for page in README.md docs/index.md; do
+    grep -Fxq -- "$toolchain" "$root/$page" || { echo "$page doesn't have $toolchain" >&2; exit 1; }
+done
 work=$(mktemp -d)
 [ -n "$work" ] || exit 1
 trap 'rm -rf -- "$work"' EXIT
@@ -12,16 +18,14 @@ tar --exclude .blood --exclude .git -C "$root" -cf - . | tar -C "$work/repo" -xf
 git -C "$work/repo" init -q
 git -C "$work/repo" add -A
 git -C "$work/repo" -c user.name=ci -c user.email=ci@example.invalid commit -qm copy
-git -C "$work/repo" tag v0.1.2
+git -C "$work/repo" tag "v$version"
 cd "$work/app"
-python3 - "$root/README.md" "file://$work/repo" "$root/package.blood" "${AMQP_PORT:-5672}" <<'P'
+python3 - "$root/README.md" "file://$work/repo" "${AMQP_PORT:-5672}" <<'P'
 import re, sys
 from pathlib import Path
 code = re.findall(r"```rust\n(.*?)```", Path(sys.argv[1]).read_text(), re.S)
-toolchain = re.search(r"toolchain: .*", Path(sys.argv[3]).read_text())[0]
-package = code[0].replace("https://github.com/infinitytmbots/amqp.blood", sys.argv[2])
-Path("package.blood").write_text(package.replace('name: "app"', f'name: "app"\n    {toolchain}', 1))
-Path("main.blood").write_text(code[1].replace("amqp://localhost", f"amqp://localhost:{sys.argv[4]}"))
+Path("package.blood").write_text(code[0].replace("https://github.com/infinitytmbots/amqp.blood", sys.argv[2]))
+Path("main.blood").write_text(code[1].replace("amqp://localhost", f"amqp://localhost:{sys.argv[3]}"))
 P
 export BLOOD_PKG_ALLOW_LOCAL=1 BLOOD_PKG_CACHE="$work/cache"
 blood pkg lock

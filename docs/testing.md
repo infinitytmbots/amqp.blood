@@ -10,7 +10,7 @@ nav_order: 8
 
 ```rust
 test "an order reaches its queue" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, tls.Disabled } {
         let fake = amqp.Fake.new()
         defer fake.close()
         let connection = fake.connect()?

@@ -50,7 +50,7 @@ fn work_slowly(connection: amqp.Connection) needs { amqp.Io, std.tasks.Tasks } f
 }
 ```
 
-`race` ends both as soon as one of them ends. This needs a root with `provide { std.sys.Host, std.tasks.PoolTasks }`.
+`race` ends both as soon as one of them ends. This needs a root with `provide { std.sys.Host, tls.awslc.Sys, tls.awslc.Live, std.tasks.PoolTasks }`.
 
 ## When the server is short of memory
 

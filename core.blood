@@ -140,7 +140,7 @@ priv fn State.must_read(s: State, leader: Want) -> bool {
 // ---- Moving bytes ----
 
 /// Hands what is queued to the wire, as far as it takes it.
-priv fn State.flush(mut s: State) needs { std.sys.Net, std.sys.Clock } fails { Error } {
+priv fn State.flush(mut s: State) needs { std.sys.Net, tls.Tls, std.sys.Clock } fails { Error } {
     let moved = false
     loop {
         let left = s.session.out.len() - s.out_at
@@ -173,7 +173,7 @@ priv fn State.flush(mut s: State) needs { std.sys.Net, std.sys.Clock } fails { E
 priv fn bytes_queued(s: State) -> u64 { s.sent + s.session.out.len() - s.out_at }
 
 /// Reads and handles what has arrived. False once the server has closed the connection.
-priv fn State.read(mut s: State) -> bool needs { std.sys.Net, std.sys.Clock } fails { Error } {
+priv fn State.read(mut s: State) -> bool needs { std.sys.Net, tls.Tls, std.sys.Clock } fails { Error } {
     s.more = false
     for _ in 0..READS {
         s.handle()?
@@ -197,7 +197,7 @@ priv fn State.handle(mut s: State) fails { Error } {
 }
 
 /// Reads, writes, and keeps the heartbeat going. Ends the connection if anything is wrong with it.
-priv fn State.step(mut s: State, reading: bool) needs { std.sys.Net, std.sys.Clock } {
+priv fn State.step(mut s: State, reading: bool) needs { std.sys.Net, tls.Tls, std.sys.Clock } {
     if s.wire is .Hung { return }
     let went: Result<(), Error> = try {
         s.step_or_fail(reading)?
@@ -206,7 +206,7 @@ priv fn State.step(mut s: State, reading: bool) needs { std.sys.Net, std.sys.Clo
     if went is .Err(e) { s.give_up(e) } else if s.session.ended is .Some(_) { hang_up(mut s) }
 }
 
-priv fn State.step_or_fail(mut s: State, reading: bool) needs { std.sys.Net, std.sys.Clock } fails { Error } {
+priv fn State.step_or_fail(mut s: State, reading: bool) needs { std.sys.Net, tls.Tls, std.sys.Clock } fails { Error } {
     if reading {
         let open = s.read()?
         if !open && s.session.ended is .None { fail network(s.address, "the server closed the connection") }
@@ -225,7 +225,7 @@ priv fn State.step_or_fail(mut s: State, reading: bool) needs { std.sys.Net, std
 }
 
 /// Ends the connection because of `e`, unless the server has already given a better reason.
-priv fn State.give_up(mut s: State, e: Error) needs { std.sys.Net, std.sys.Clock } {
+priv fn State.give_up(mut s: State, e: Error) needs { std.sys.Net, tls.Tls, std.sys.Clock } {
     match e {
         .Protocol(why) => {
             // Tell the server what it did wrong. It may not listen any more.
@@ -249,14 +249,14 @@ priv fn State.give_up(mut s: State, e: Error) needs { std.sys.Net, std.sys.Clock
 }
 
 /// Sends what is queued. A failure ends the connection.
-priv fn flush_or_give_up(mut s: State) needs { std.sys.Net, std.sys.Clock } {
+priv fn flush_or_give_up(mut s: State) needs { std.sys.Net, tls.Tls, std.sys.Clock } {
     if s.wire is .Hung { return }
     let went = try s.flush()
     if went is .Err(e) { s.give_up(e) }
 }
 
 /// Ends the connection on this side.
-priv fn hang_up(mut s: State) needs { std.sys.Net } {
+priv fn hang_up(mut s: State) needs { std.sys.Net, tls.Tls } {
     s.session.end(.Closed("the connection is closed"))
     s.rx = std.bytes.Bytes.new()
     s.out_at = 0
@@ -342,7 +342,7 @@ priv fn State.leave(mut s: State, id: u64) -> News {
 }
 
 /// Waits until `want` is there, the connection ends, or time is up, which returns false.
-priv fn core_wait(c: Core, want: Want, deadline: u64) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+priv fn core_wait(c: Core, want: Want, deadline: u64) -> bool needs { std.sys.Net, tls.Tls, std.sys.Poll, std.sys.Clock } fails { Error } {
     loop {
         // This task may have been woken to serve the connection, and not need it any more. So it
         // also passes that on.
@@ -377,7 +377,7 @@ priv enum Next {
 }
 
 /// Serves the connection until `want` is there.
-priv fn Core.serve(c: Core, move pump: Pump, want: Want, deadline: u64) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+priv fn Core.serve(c: Core, move pump: Pump, want: Want, deadline: u64) -> bool needs { std.sys.Net, tls.Tls, std.sys.Poll, std.sys.Clock } fails { Error } {
     let cancelled = false
     let done = loop {
         let (next, woken) = c.state.with { mut s =>
@@ -409,7 +409,7 @@ priv fn Core.serve(c: Core, move pump: Pump, want: Want, deadline: u64) -> bool 
 }
 
 /// Decides how long to wait, and for what.
-priv fn State.plan(mut s: State, mut pump: Pump, want: Want, deadline: u64, reading: bool) -> Next needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+priv fn State.plan(mut s: State, mut pump: Pump, want: Want, deadline: u64, reading: bool) -> Next needs { std.sys.Net, tls.Tls, std.sys.Poll, std.sys.Clock } {
     if s.is_ready(want) { return .Done(true) }
     let now = std.sys.Clock.now()
     if now >= deadline { return .Done(false) }
@@ -445,7 +445,7 @@ priv fn State.resign(mut s: State, move pump: Pump) -> (Option<Pump>, Vec<Flag>)
 
 priv fn core_deadline(c: Core) -> u64 needs { std.sys.Clock } { if c.timeout_ms == 0 { NO_DEADLINE } else { deadline_after(c.timeout_ms) } }
 
-priv fn release_core(move shared: std.sync.Shared<Core>) needs { std.sys.Net, std.sys.Poll } {
+priv fn release_core(move shared: std.sync.Shared<Core>) needs { std.sys.Net, tls.Tls, std.sys.Poll } {
     std.sync.Shared.release_with(move shared) { move core =>
         let Core { state, waker, .. } = move core
         let State { wire, pump, waiting, .. } = std.sync.Mutex.into_inner(move state)

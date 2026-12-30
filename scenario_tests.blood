@@ -79,7 +79,7 @@ fn basics(connection: amqp.Connection) needs { amqp.Io, std.test.Asserts } fails
     assert channel.queue_delete(q.name)? == 0
 }
 
-test "publish, get, consume and acknowledge" { provide { std.sys.Host } { on_both(.Basics)? } }
+test "publish, get, consume and acknowledge" { provide { std.sys.Host, tls.Unaudited } { on_both(.Basics)? } }
 
 fn mistakes(connection: amqp.Connection) needs { amqp.Io, std.test.Asserts } fails { amqp.Error } {
     let good = connection.create_channel()?
@@ -103,7 +103,7 @@ fn mistakes(connection: amqp.Connection) needs { amqp.Io, std.test.Asserts } fai
     assert good.queue_declare_passive(q)?.name == q
 }
 
-test "a mistake closes its channel, and nothing else" { provide { std.sys.Host } { on_both(.Mistakes)? } }
+test "a mistake closes its channel, and nothing else" { provide { std.sys.Host, tls.Unaudited } { on_both(.Mistakes)? } }
 
 fn routing(connection: amqp.Connection) needs { amqp.Io, std.test.Asserts } fails { amqp.Error } {
     let ch = connection.create_channel()?
@@ -150,7 +150,7 @@ fn routing(connection: amqp.Connection) needs { amqp.Io, std.test.Asserts } fail
     for name in ["blood_amqp_main", "blood_amqp_dead"] { ch.exchange_delete(name)? }
 }
 
-test "exchanges route, chain and dead-letter" { provide { std.sys.Host } { on_both(.Routing)? } }
+test "exchanges route, chain and dead-letter" { provide { std.sys.Host, tls.Unaudited } { on_both(.Routing)? } }
 
 fn returns(connection: amqp.Connection) needs { amqp.Io, std.test.Asserts } fails { amqp.Error } {
     let ch = connection.create_channel()?
@@ -165,7 +165,7 @@ fn returns(connection: amqp.Connection) needs { amqp.Io, std.test.Asserts } fail
     assert ch.take_returns()?.is_empty()
 }
 
-test "mandatory messages come back before they are confirmed" { provide { std.sys.Host } { on_both(.Returns)? } }
+test "mandatory messages come back before they are confirmed" { provide { std.sys.Host, tls.Unaudited } { on_both(.Returns)? } }
 
 fn prefetch(connection: amqp.Connection, real: bool) needs { amqp.Io, std.sys.Env, std.test.Asserts } fails { amqp.Error } {
     for global in [false, true] {
@@ -191,7 +191,7 @@ fn prefetch(connection: amqp.Connection, real: bool) needs { amqp.Io, std.sys.En
     }
 }
 
-test "prefetch counts for each consumer, or for the channel" { provide { std.sys.Host } { on_both(.Prefetch)? } }
+test "prefetch counts for each consumer, or for the channel" { provide { std.sys.Host, tls.Unaudited } { on_both(.Prefetch)? } }
 
 fn deletion(connection: amqp.Connection) needs { amqp.Io, std.test.Asserts } fails { amqp.Error } {
     let ch = connection.create_channel()?
@@ -215,7 +215,7 @@ fn deletion(connection: amqp.Connection) needs { amqp.Io, std.test.Asserts } fai
     assert renewed.next()? is .Some(d) && text_of(d) == "x"
 }
 
-test "a deleted queue ends its consumer" { provide { std.sys.Host } { on_both(.Deletion)? } }
+test "a deleted queue ends its consumer" { provide { std.sys.Host, tls.Unaudited } { on_both(.Deletion)? } }
 
 fn large(connection: amqp.Connection) needs { amqp.Io, std.test.Asserts } fails { amqp.Error } {
     let ch = connection.create_channel()?
@@ -231,7 +231,7 @@ fn large(connection: amqp.Connection) needs { amqp.Io, std.test.Asserts } fails 
     }
 }
 
-test "large messages arrive whole" { provide { std.sys.Host } { on_both(.Large)? } }
+test "large messages arrive whole" { provide { std.sys.Host, tls.Unaudited } { on_both(.Large)? } }
 
 /// One channel serves many queues, moves messages on, and answers requests: what a Discord bot does
 /// that gets its events from a gateway.
@@ -285,4 +285,4 @@ fn worker(connection: amqp.Connection) needs { amqp.Io, std.test.Asserts } fails
     ch.exchange_delete(dead)?
 }
 
-test "one channel can serve many queues" { provide { std.sys.Host } { on_both(.Worker)? } }
+test "one channel can serve many queues" { provide { std.sys.Host, tls.Unaudited } { on_both(.Worker)? } }

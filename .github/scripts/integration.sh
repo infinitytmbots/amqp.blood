@@ -76,7 +76,16 @@ ssl_options.keyfile = /tls/server.key
 ssl_options.verify = verify_none
 ssl_options.versions.1 = tlsv1.3
 CONF
-        AMQP_TEST_STEP=tls AMQP_TEST_URL="amqps://localhost:$port?cacertfile=$work/ca.crt" blood test --timeout 100 live_tests.blood scenario_tests.blood
+        export AMQP_TEST_STEP=tls AMQP_TEST_URL="amqps://localhost:$port?cacertfile=$work/ca.crt"
+        blood test --timeout 100 live_tests.blood scenario_tests.blood
+        # Again with AWS-LC, in a copy: as a dependency of this package, everybody who uses it would need to allow its C code.
+        mkdir "$work/awslc"
+        tar --exclude .blood --exclude .git -cf - . | tar -C "$work/awslc" -xf -
+        cd "$work/awslc"
+        perl -pi -e 's/tls\.Unaudited/tls.awslc.Sys, tls.awslc.Live/' live_tests.blood scenario_tests.blood
+        perl -pi -e 's/^    deps: \[\n/$&        Dep { name: "tls.awslc", source: .Blood, allow_ffi: true, caps: [.Fs, .Random] }\n/' package.blood
+        blood pkg lock
+        blood test --timeout 100 live_tests.blood scenario_tests.blood
         ;;
     restart)
         start 5672 </dev/null

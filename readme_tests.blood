@@ -76,7 +76,7 @@ fn has_queue(connection: amqp.Connection, name: str) -> bool needs { amqp.Io } f
 }
 
 test "an order reaches its queue" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, tls.Disabled } {
         let fake = amqp.Fake.new()
         defer fake.close()
         let connection = fake.connect()?
@@ -109,7 +109,7 @@ fn wait_until_empty(channel: amqp.Channel, queue: str) needs { amqp.Io } fails {
 }
 
 test "the images are handled" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, tls.Disabled, std.tasks.PoolTasks } {
         let fake = amqp.Fake.new()
         defer fake.close()
         let connection = fake.connect()?
@@ -129,7 +129,7 @@ fn converse(connection: amqp.Connection) -> str needs { amqp.Io, std.tasks.Tasks
 }
 
 test "a question gets its answer" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, tls.Disabled, std.tasks.PoolTasks } {
         let fake = amqp.Fake.new()
         defer fake.close()
         let connection = fake.connect()?
