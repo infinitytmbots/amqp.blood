@@ -10,7 +10,7 @@
 
 > [!WARNING]
 > **Not for production yet.** Blood is early pre-alpha, and nobody has audited its TLS and cryptography, nor its bindings to AWS-LC.
-> This version is built and tested with Blood 0.0.28 and RabbitMQ 4.4.2 and 3.13.7.
+> This version is built and tested with Blood 0.0.30 and RabbitMQ 4.4.2 and 3.13.7.
 
 amqp is a library for the [Blood](https://github.com/anomalyco/blood) programming language. It speaks AMQP 0-9-1 with RabbitMQ's extensions: it declares queues and exchanges, publishes and consumes.
 
@@ -35,11 +35,11 @@ A client needs the network, so Blood asks you to allow that. Put this in your `p
 Package {
     name: "app"
     entry: "app.main"
-    toolchain: "0.0.28"
+    toolchain: "0.0.30"
     deps: [
         Dep {
             name: "amqp"
-            source: .Git { url: "https://github.com/infinitytmbots/amqp.blood", tag: "v0.2.0" }
+            source: .Git { url: "https://github.com/infinitytmbots/amqp.blood", tag: "v0.2.1" }
             caps: [.Clock, .Fs, .Net, .Random]
         }
         Dep { name: "tls", source: .Blood, caps: [.Fs] }
